@@ -511,8 +511,8 @@ def main():
             bench.run(10)
             bench.input_din(port, b'\x04\x05\xf7' + records[0])
             bench.run(400)
-            assert_bytes(bench.read_host(port), b'\xf0\x7d\x01\x02\xf7' + speed_report(1) + records[0],
-                         'DIN framing recovery and settled rate')
+            assert_bytes(bench.read_host(port), b'\xf0\x7d\x01\x02\xf7' + records[0],
+                         'DIN framing recovery at unchanged rate')
 
             # Corrupt a received internal heartbeat's CRC while DIN OUT is
             # mid-SysEx. The reset closes it and then admits the next message.

@@ -94,6 +94,7 @@ public:
 
     void reset() { status_ = count_ = 0; sysex_ = sysexSent_ = false; }
     bool sysex() const { return sysex_; }
+    bool atBoundary() const { return !sysex_ && count_ == 0; }
 
 private:
     template <typename Emit>

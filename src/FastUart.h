@@ -15,6 +15,7 @@ struct FastUart {
     uint8_t *extendedRx;
     volatile uint8_t testIdle, testTxDrain;
     volatile uint16_t firstRxLoss, lastRxLoss;
+    volatile uint8_t wireStatus, dataStatus, senseSeen;
 
     bool read(uint8_t &byte) {
         if (rxTail == rxHead) return false;

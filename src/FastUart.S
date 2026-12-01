@@ -57,6 +57,17 @@
     lds r18, \reg + 6
     andi r19, 0x1c
     brne 2f
+.if \extended
+    /* Record proof at the wire, including when the raw ring is full.
+       Realtime may interrupt SysEx without ending it. */
+    sbrc r18, 7
+    rjmp .LwireStatus\@
+    /* Last data byte's status context. One snapshot per ms distinguishes
+       an advancing dump from stale F0 followed by clocks alone. */
+    lds r19, \uart + UART_WIRE_STATUS
+    sts \uart + UART_DATA_STATUS, r19
+.LwireDone\@:
+.endif
     lds r30, \uart
     inc r30
 .if \extended
@@ -78,6 +89,15 @@
 .endif
     ldi r19, 0x80
 2:
+.if \extended
+    /* A missing wire byte could have been EOX. A full software ring still
+       lets this ISR see the wire status accurately. */
+    sbrc r19, 7
+    rjmp .LmarkedWireLoss\@
+    clr r30
+    sts \uart + UART_WIRE_STATUS, r30
+.LmarkedWireLoss\@:
+.endif
     lds r18, \uart + 4
 .if \extended
     /* Mark the gap between valid queued bytes. A burst of errors before
@@ -125,6 +145,17 @@
 .if \extended
 .LrestoreDin\@:
     uart_restore
+.LwireStatus\@:
+    cpi r18, 0xf8
+    brsh .LwireRealtime\@
+    sts \uart + UART_WIRE_STATUS, r18
+    rjmp .LwireDone\@
+.LwireRealtime\@:
+    cpi r18, 0xfe
+    brne .LwireResume\@
+    sts \uart + UART_SENSE_SEEN, r18
+.LwireResume\@:
+    rjmp .LwireDone\@
 .LserviceTest\testPort:
     /* One RX interrupt refills the double-buffered SPI transmitter.
        Idle 0xff keeps sampling RX while holding MIDI TX high. */

@@ -7,6 +7,9 @@
 #define UART_TEST_TX_DRAIN 522
 #define UART_FIRST_RX_LOSS 523
 #define UART_LAST_RX_LOSS 525
+#define UART_WIRE_STATUS 527
+#define UART_DATA_STATUS 528
+#define UART_SENSE_SEEN 529
 
 // The receive rings start on page boundaries and use the rest of SRAM bank 0.
 #define DIN_1_RX 0xa200

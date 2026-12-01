@@ -128,7 +128,7 @@ private:
     uint8_t controlLength() const {
         const uint8_t command = bytes_[6];
         if (side_ == MidiSide::Din) return turboDinFrameLength(command);
-        if (bytes_[1] == 0x7D) return command == 1 || command == 3 ? 8 : 0;
+        if (bytes_[1] == 0x7D) return command == 1 || command == 3 || command == 4 ? 8 : 0;
         if (command == 1) return 8;
         if (command != 3) return 0;
         if (size_ >= 8 && bytes_[7] > 11) return 0;

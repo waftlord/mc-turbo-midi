@@ -14,6 +14,8 @@ Send these messages on the USB MIDI destination paired with the DIN port being c
 | --- | --- | --- |
 | Host → bridge | `F0 00 20 3C 04 00 01 F7` | TM-1-compatible probe. Start Turbo on an idle port when its cap allows it, then report the settled DIN rate. An active link reports its current rate. |
 | Host → bridge | `F0 7D 4D 43 4C 01 01 F7` | Read the settled DIN rate without starting Turbo. |
+| Host → bridge | `F0 7D 4D 43 4C 01 04 F7` | Read the candidate version and diagnostics on this port. |
+| Bridge → host | `F0 7D 4D 43 4C 01 05 01 00 04 01 ss rr ff oo qq uu F7` | v1.0.4-rc.1, settled rate, last reason for leaving active Turbo, and four counters. |
 | Host → bridge | `F0 00 20 3C 04 00 03 ss F7` | Set the rate limit and initiate negotiation where applicable. |
 | Bridge → host | `F0 00 20 3C 04 00 02 ss F7` | The settled rate, after a query, reconnect or rate change. Turbo confirmation requires a status byte received from the peer at the final baud rate. A batch containing data bytes alone cannot confirm the link. |
 
@@ -22,6 +24,10 @@ Use limit code `01` or legacy `00` for 1×, `02` for 2×, `04` for 4× or `07` f
 Change speeds between transfers with one initiator per DIN pair. A simultaneous attempt can time out and settle at 1×. Retry from one end once both peers are idle. Speed replies are asynchronous, carry no request ID, and may wait for a MIDI message boundary. Treat an absent report as unknown. On disconnect, invalidate in-flight requests and the displayed rate. On reconnect, rebind both endpoints and query again. The live DIN link may have kept its previous rate. Retry interrupted instrument transfers at the application level.
 
 For stock equipment or an unknown model, begin at 1× or use a conservative 4× cap during qualification. Raise the cap only after the peer is stable. For unidirectional connections, use 1×. Active Sensing used for Turbo is link-local. The bridge also consumes exact DIN TurboMIDI handshake frames and a host-side USB recovery command. These reserved frames are not a general-purpose tunnel.
+
+The diagnostic reason `rr` is 0 since boot until an active Turbo link has been left, 1 for a peer timeout, 2 for a UART fault and 3 for a requested rate change. Counters are observed framing/parity fault groups (`ff`), hardware overrun groups (`oo`), software receive-buffer exhaustion groups (`qq`) and established USB transport session resets (`uu`). Each saturates at 127 and resets on power-up. Several errors can coalesce before the main loop sees them. Reading diagnostics preserves the counters and waits for an input message boundary. The 16U2 image is shared with v1.0.2 and v1.0.3.
+
+Once a peer has supplied Active Sensing at Turbo, the ordinary watchdog uses fresh FE or advancing data in an open wire SysEx. This lets a long uninterrupted dump run while preventing isolated clocks, repeated statuses or orphan bytes from keeping a sensing peer at the old baud. A peer that has only confirmed with another MIDI status retains the earlier activity timeout until it sends FE. Peer loss abandons partial running status and an already-started outgoing dump on that port. A UART framing fault at 1× displays a warning until a complete message arrives or two seconds pass without another reported framing fault.
 
 ### Machinedrum MIDI UPGRADE
 
@@ -51,4 +57,4 @@ Each DIN pair has its own input ring, packetizer and output byte queue. The two 
 
 For host-to-DIN SysEx, the bridge can prefill an open message to reduce gaps during concurrent dumps. It releases a complete record immediately when its turn reaches the head of the queue. It also releases the pending start when a subsequent channel status ends the record. For an open record the prefill ends at 7,168 bytes, after 150 ms without new payload, or after 1,250 ms from its start. After 150 ms it also releases a queue that accumulated fewer than one byte per elapsed millisecond. These are limits on deliberate buffering. Queued earlier MIDI, negotiation, the DIN serialization time and USB scheduling add to the time a host observes.
 
-During a host IN pause, the main MCU can keep receiving into external SRAM. While the packet queue is full, fresh writes to the raw DIN ring maintain the negotiated link. Once these buffers fill, the affected port can lose part of the current message. A received F7 after a fault can be a recovery terminator. Verify the expected length and contents before accepting a dump.
+During a host IN pause, the main MCU can keep receiving into external SRAM. The UART interrupt records genuine FE and progressing SysEx before checking space in the raw ring. A full ring can lose part of the message while a live sensing peer retains its negotiated rate. A received F7 after a fault can be a recovery terminator. Verify the expected length and contents before accepting a dump.

@@ -20,7 +20,10 @@ static_assert(offsetof(FastUart, rx) == 5 && offsetof(FastUart, tx) == UART_TX_B
               offsetof(FastUart, testIdle) == UART_TEST_IDLE &&
               offsetof(FastUart, testTxDrain) == UART_TEST_TX_DRAIN &&
               offsetof(FastUart, firstRxLoss) == UART_FIRST_RX_LOSS &&
-              offsetof(FastUart, lastRxLoss) == UART_LAST_RX_LOSS,
+              offsetof(FastUart, lastRxLoss) == UART_LAST_RX_LOSS &&
+              offsetof(FastUart, wireStatus) == UART_WIRE_STATUS &&
+              offsetof(FastUart, dataStatus) == UART_DATA_STATUS &&
+              offsetof(FastUart, senseSeen) == UART_SENSE_SEEN,
               "Keep the assembly queue layout in sync");
 
 namespace {
@@ -61,6 +64,9 @@ uint8_t nextPort = 0;
 uint32_t lastDeviceGrant = 0;
 uint32_t lastData = 0;
 uint32_t lastHeartbeat = 0;
+
+// Diagnostic counters fit directly in a MIDI data byte and saturate.
+void countFault(uint8_t &counter) { if (counter < 127) ++counter; }
 
 class Queue {
 public:
@@ -149,6 +155,8 @@ uint32_t nowMs() {
 void configureUart(FastUart &queue, volatile uint8_t *reg, uint8_t divisor, uint8_t mode = 0) {
     ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
         reg[1] = 0;
+        queue.txTail = queue.txHead;
+        queue.wireStatus = queue.dataStatus = queue.senseSeen = 0;
         queue.rxTail = queue.rxHead;
         queue.tailEpoch = queue.rxEpoch;
         queue.error = 0;
@@ -298,6 +306,15 @@ struct Port {
 
     void setSpeed(uint8_t code) {
         dinFilter.clear();
+        if (code == TurboLink::normalSpeed && turbo.speed() != TurboLink::normalSpeed) {
+            // A peer reset invalidates both running statuses. Preserve already
+            // queued complete messages and the EOX owed to the USB receiver.
+            inputLoss = true;
+            recoverInput();
+            outgoing = MidiBoundary{};
+            awaitDinTxStatus = true;
+            closeDin = false;
+        }
         if (code == TurboLink::fastTestSpeed) {
             startFastTest();
         } else {
@@ -309,7 +326,9 @@ struct Port {
                     fastTestUart = 0;
                     reg[1] = _BV(TXEN0) | _BV(RXEN0);
                 }
-                while (!(reg[0] & _BV(TXC0))) {}
+                // Two remaining SPI bytes need only a few microseconds.
+                // Bound the wait if the transmitter stopped during recovery.
+                for (uint16_t polls = 0; polls < 512 && !(reg[0] & _BV(TXC0)); ++polls) {}
             }
             configureUart(uart, reg, dividerForSpeed[code]);
             if (fastTestOwner == number) fastTestOwner = noLimit;
@@ -365,7 +384,10 @@ struct Port {
 
     void packet(const uint8_t *event) {
         if (toHost.free() < 4) {
-            if (linkReady) fault = Panel::Fault::RxFull;
+            if (linkReady) {
+                if (!inputLoss) countFault(rxFullCount);
+                fault = Panel::Fault::RxFull;
+            }
             inputLoss = true;
             return;
         }
@@ -419,6 +441,8 @@ struct Port {
                         requestedLimitFromHost = true;
                         fault = Panel::Fault::None;
                     }
+                } else if (frame[6] == 4) {
+                    diagnosticsRequested = true;
                 } else if (frame[1] == 0x7d) {
                     usbUpdate = true;
                 } else {
@@ -461,6 +485,17 @@ struct Port {
         awaitStatus = true;
     }
 
+    void serviceWireEvidence(uint32_t now) {
+        uint8_t sense, dataStatus;
+        ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+            sense = uart.senseSeen;
+            dataStatus = uart.dataStatus;
+            uart.senseSeen = uart.dataStatus = 0;
+        }
+        if (sense || dataStatus == 0xf0) turbo.noteWireProgress(now, sense);
+        if (fault == Panel::Fault::Din && now - lastDinFault >= 2000) fault = Panel::Fault::None;
+    }
+
     uint8_t readFastTest(uint8_t *input, uint8_t budget, uint32_t now) {
         uint8_t length = 0;
         for (uint8_t packed; budget && uart.read(packed); --budget) {
@@ -468,7 +503,11 @@ struct Port {
             const auto result = testDecoder.accept(packed, byte);
             if (result == TurboTestSerial::Decoder::Result::BadStop) {
                 dinFilter.clear();
-                if (!turbo.reportTransportError(now, true)) fault = Panel::Fault::Din;
+                countFault(dinErrorCount);
+                if (!turbo.reportTransportError(now, true)) {
+                    fault = Panel::Fault::Din;
+                    lastDinFault = now;
+                }
                 return 0;
             }
             if (result == TurboTestSerial::Decoder::Result::Byte) input[length++] = byte;
@@ -521,10 +560,15 @@ struct Port {
                                        : uart.readDin(input, readBudget, error);
         if (!length) dinFilter.expire(now, [this](uint8_t value) { forwardDin(value); });
         if (error && (testing || inputSeen || error != _BV(FE0))) {
+            if (error & (_BV(FE0) | _BV(UPE0))) countFault(dinErrorCount);
+            if (error & _BV(DOR0)) countFault(overrunCount);
+            if (error & 0x80) countFault(rxFullCount);
             inputLoss = true;
             dinFilter.clear();
-            if (!turbo.reportTransportError(now, error == _BV(FE0))) {
+            const bool bufferLossOnly = !(error & (_BV(FE0) | _BV(UPE0))) && !testing && !turbo.busy();
+            if (bufferLossOnly || !turbo.reportTransportError(now, error == _BV(FE0))) {
                 fault = error & (0x80 | _BV(DOR0)) ? Panel::Fault::RxFull : Panel::Fault::Din;
+                if (fault == Panel::Fault::Din) lastDinFault = now;
             }
             recoverInput();
             return;
@@ -581,7 +625,16 @@ struct Port {
             if (value < 0x80 || value == 0xf7) return;
             awaitStatus = false;
         }
-        parser.accept(value, number << 4, [this](const uint8_t *event) { packet(event); });
+        parser.accept(value, number << 4, [this, value](const uint8_t *event) {
+            packet(event);
+            // A delivered channel/system message or a real wire EOX proves
+            // receive service. Interleaved clock and synthetic EOX do not.
+            const uint8_t cin = event[0] & 15;
+            if (!inputLoss && (fault == Panel::Fault::Din || fault == Panel::Fault::RxFull) &&
+                ((cin >= 8 && cin <= 14) || cin == 2 || cin == 3 || value == 0xf6 || value == 0xf7)) {
+                fault = Panel::Fault::None;
+            }
+        });
     }
 
     void cycleLimit(uint32_t now) {
@@ -592,7 +645,26 @@ struct Port {
         panel.previewLimit(number, now);
     }
 
-    __attribute__((noinline)) void serviceDin(uint32_t now) {
+    __attribute__((noinline)) void discardOrphanOutput(uint32_t now) {
+        for (uint8_t budget = 48; budget && !toDin.empty(); --budget) {
+            const uint8_t byte = toDin.front();
+            if (byte >= 0x80 && byte < 0xf7) {
+                awaitDinTxStatus = false;
+                return;
+            }
+            if (byte >= 0xf8) {
+                if (!uart.writable()) return;
+                write(&byte, 1, now);
+            } else if (byte == 0xf7 && sysexEnds) {
+                --sysexEnds;
+            }
+            toDin.pop();
+            ++credit;
+        }
+    }
+
+    __attribute__((noinline)) void serviceDin(uint32_t now, bool newMillisecond) {
+        if (newMillisecond) serviceWireEvidence(now);
         if (closeDin && fastTest()) closeDin = false;
         if (closeDin) {
             if (!uart.writable()) return;
@@ -635,13 +707,20 @@ struct Port {
                 button = false;
             }
         }
-        turbo.tick(now);
+        // A settled link only has millisecond timers. Handshake states
+        // still run on every pass so UART-drain and reply deadlines keep
+        // their normal latency.
+        if (newMillisecond || turbo.busy()) turbo.tick(now);
         if (fastTestOwner == number) {
             if (turbo.recovering() && fastTest() && idle()) setSpeed(TurboLink::normalSpeed);
             if (!turbo.busy() || (turbo.recovering() && !fastTest())) fastTestOwner = noLimit;
         }
         if (turbo.pausePayload() && parser.sysex()) inputLoss = true;
         if (turbo.pausePayload() || !linkReady || resetPending) return;
+        if (awaitDinTxStatus) {
+            if (!waitingForControl) discardOrphanOutput(now);
+            if (awaitDinTxStatus) return;
+        }
         uint8_t count = 0;
         uint8_t head = uart.txHead;
         const uint8_t capacity = uart.writable();
@@ -677,21 +756,36 @@ struct Port {
         }
     }
 
+    template <size_t Length>
+    void writeReport(const uint8_t (&bytes)[Length]) {
+        MidiPacketizer reply;
+        for (uint8_t byte : bytes) {
+            reply.accept(byte, number << 4, [this](const uint8_t *event) { packet(event); });
+        }
+    }
+
     void serviceReport() {
         // Wait for a MIDI boundary so reports cannot interrupt DIN SysEx.
-        if (!linkReady || !report || requestedLimit != noLimit || button || turbo.busy()
-            || parser.sysex() || dinFilter.pending() || toHost.free() < 12) return;
-        const uint8_t response[] = {0xf0, 0x00, 0x20, 0x3c, 0x04, 0x00, 0x02,
-                                    turbo.speed(), 0xf7};
-        MidiPacketizer speedReport;
-        for (uint8_t byte : response) {
-            speedReport.accept(byte, number << 4,
-                              [this](const uint8_t *event) { packet(event); });
+        if ((!report && !diagnosticsRequested) || !linkReady || requestedLimit != noLimit || button ||
+            turbo.busy() || !parser.atBoundary() || dinFilter.pending()) return;
+        if (report) {
+            if (toHost.free() < 12) return;
+            const uint8_t response[] = {0xf0, 0x00, 0x20, 0x3c, 0x04, 0x00, 0x02, turbo.speed(), 0xf7};
+            writeReport(response);
+            report = false;
+        } else {
+            if (toHost.free() < 24) return;
+            const uint8_t response[] = {0xf0, 0x7d, 0x4d, 0x43, 0x4c, 1, 5, 1, 0, 4, 1,
+                turbo.speed(), static_cast<uint8_t>(turbo.lastFallback()),
+                dinErrorCount, overrunCount, rxFullCount, usbResetCount, 0xf7};
+            writeReport(response);
+            diagnosticsRequested = false;
         }
-        report = false;
     }
 
     void resetTransport() {
+        if (linkReady) countFault(usbResetCount);
+        diagnosticsRequested = false;
         closeDin |= outgoing.sysex();
         toDin.clear();
         toHost.clear();
@@ -723,12 +817,15 @@ struct Port {
     uint32_t lastHostAt = 0;
     uint32_t hostSysExStarted = 0;
     uint32_t lastDinAt = 0;
+    uint32_t lastDinFault = 0;
     uint16_t credit = 0;
     uint16_t sysexEnds = 0;
     uint8_t requestedLimit = noLimit;
     bool requestedLimitFromHost = false;
     bool button = false;
     bool report = false;
+    bool diagnosticsRequested = false;
+    uint8_t dinErrorCount = 0, overrunCount = 0, rxFullCount = 0, usbResetCount = 0;
     bool pendingTx = false;
     bool closeDin = false;
     Panel::Fault fault = Panel::Fault::None;
@@ -737,6 +834,7 @@ struct Port {
     uint8_t blockedRxHead = 0;
     bool awaitStatus = true;
     bool awaitHostStatus = true;
+    bool awaitDinTxStatus = false;
     bool hostSysEx = false;
 };
 
@@ -994,11 +1092,12 @@ int main() {
         // Listen for a late MIDI reply during the quiet interval before
         // changing the UART from its ordinary 1 Mbps rate.
         if (!probingCdc || UBRR0L == 0) serviceUsbIn(now);
-        for (Port &port : ports) port.serviceDin(now);
+        const bool newMillisecond = now != nextPanel;
+        for (Port &port : ports) port.serviceDin(now, newMillisecond);
         for (Port &port : ports) port.readDin(now);
         if (!probingCdc) serviceUsbOut(now);
 
-        if (now != nextPanel) {
+        if (newMillisecond) {
             nextPanel = now;
             const uint8_t pressed = panel.takeTurboPresses(now);
             Panel::Status status[2];

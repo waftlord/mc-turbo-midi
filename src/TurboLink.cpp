@@ -29,6 +29,8 @@ constexpr uint8_t localCapabilities = capabilityBit(2) | capabilityBit(4) |
 constexpr uint16_t senseInterval = 150;
 constexpr uint16_t senseTimeout = 300;
 constexpr uint16_t recoveryInterval = 350;
+// Even a full 256-byte UART TX ring drains in under 83 ms at 1x.
+constexpr uint16_t drainTimeout = 100;
 constexpr uint16_t restartRetryInterval = 1200;
 constexpr uint8_t settlingInterval = 10;
 
@@ -56,7 +58,10 @@ bool TurboLink::busy() const {
 
 void TurboLink::enter(State state, uint32_t now) {
   if (state == State::Normal || state == State::SendAnswer) higherTestForRate_ = 0;
-  if (state == State::SendRequest || state == State::SendAnswer) upgradeReceiver_ = false;
+  if (state == State::SendRequest || state == State::SendAnswer) {
+    upgradeReceiver_ = false;
+    sensingPeer_ = false;
+  }
   if (state == State::SendRequest) initiator_ = true;
   if (state == State::SendAnswer) initiator_ = false;
   state_ = state;
@@ -82,7 +87,9 @@ void TurboLink::recover(uint32_t now, uint16_t quietMs) {
   enter(State::Recovering, now);
 }
 
-void TurboLink::stop(uint32_t now, uint8_t restartLimit, bool failed, bool waitForPeer) {
+void TurboLink::stop(uint32_t now, uint8_t restartLimit, bool failed, bool waitForPeer,
+                     Fallback cause) {
+  if (state_ == State::Active) lastFallback_ = cause;
   failed_ = failed;
   restartLimit_ = restartLimit;
 
@@ -303,17 +310,28 @@ uint8_t TurboLink::byteTimeout() const {
   }
 }
 
+void TurboLink::noteWireProgress(uint32_t now, bool activeSenseSeen) {
+  if (state_ != State::Active) return;
+  lastWireProgress_ = now;
+  lastDinByte_ = now;
+  if (activeSenseSeen) {
+    sensingPeer_ = true;
+    upgradeReceiver_ = false;
+  }
+}
+
 void TurboLink::observeDinByte(uint8_t byte, uint32_t now) {
   noteDinActivity(now);
   if (state_ == State::WaitPeer && byte >= 0x80 && byte != 0xf7) {
     upgradeReceiver_ = false;
+    sensingPeer_ = byte == activeSense;
+    lastWireProgress_ = now;
     failed_ = false;
     retryRequest_ = false;
     enter(State::Active, now);
     publishSpeed(finalSpeed_, true);
     return;
   }
-  if (state_ == State::Active && byte == activeSense) upgradeReceiver_ = false;
   if (!byteTimeout() || byte >= 0xF8) return;
   if (byte == 0xF0) awaitingFrame_ = true;
   if (!awaitingFrame_) return;
@@ -322,6 +340,7 @@ void TurboLink::observeDinByte(uint8_t byte, uint32_t now) {
 }
 
 bool TurboLink::reportTransportError(uint32_t now, bool framingOnly) {
+  if (state_ == State::Normal) return false;
   if (framingOnly && ((state_ == State::WaitAnswer && retryRequest_) ||
       state_ == State::WaitAck || state_ == State::Settling || state_ == State::WaitPeer ||
       state_ == State::WaitUpgradeAnswer)) {
@@ -341,7 +360,7 @@ bool TurboLink::reportTransportError(uint32_t now, bool framingOnly) {
     failNegotiation(now, false);
     return true;
   } else if (!recovering()) {
-    stop(now, 0, true);
+    stop(now, 0, state_ != State::Active, true, Fallback::UartError);
   }
   return false;
 }
@@ -438,16 +457,17 @@ void TurboLink::tick(uint32_t now) {
       return;
     case State::Active:
       // The upgrade receiver polls for the next SysEx and sends no idle MIDI.
-      if (!upgradeReceiver_ && now - lastDinByte_ > senseTimeout) {
-        stop(now, 0, true, false);
+      if (!upgradeReceiver_ && now - (sensingPeer_ ? lastWireProgress_ : lastDinByte_) > senseTimeout) {
+        stop(now, 0, false, false, Fallback::PeerTimeout);
       } else if (now - lastSenseSent_ >= senseInterval && sendDin_(&activeSense, 1)) {
         lastSenseSent_ = now;
       }
       return;
     case State::Recovering:
       if (!recoveryDrained_) {
-        if (!dinTxIdle_()) return;
-        if (upgradeReceiver_ && wireSpeed_ != normalSpeed) {
+        const bool drained = dinTxIdle_();
+        if (!drained && elapsed < drainTimeout) return;
+        if (drained && upgradeReceiver_ && wireSpeed_ != normalSpeed) {
           // This receiver also stays at Turbo when the sender goes silent.
           // Request 1x at its current baud, then drain F7 before switching.
           upgradeReceiver_ = false;

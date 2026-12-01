@@ -30,7 +30,8 @@ def build(bundle: Path, output: Path, pio: str) -> None:
             shutil.copytree(ROOT / folder, snapshot / folder,
                             ignore=shutil.ignore_patterns(".DS_Store", "__pycache__"))
         for name in ("README.md", "PROTOCOL.md", "BENCH_SYSEX.md", "AUDIT.md",
-                     "LICENSE", "THIRD_PARTY_NOTICES.md", "platformio.ini"):
+                     "TEST_FIRMWARE.md", "DIN_RECOVERY_AUDIT.md", "LICENSE",
+                     "THIRD_PARTY_NOTICES.md", "platformio.ini"):
             shutil.copy2(ROOT / name, snapshot / name)
         with ZipFile(bundle) as upstream:
             photo = upstream.read(f"megacmd_usb_dfu_1.0.4/{DFU_PHOTO}")

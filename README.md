@@ -6,7 +6,9 @@
 
 ## Install on MegaCommand DIY
 
-The bridge replaces the full MCL application. Download the complete v1.0.3 package from the [GitHub release](https://github.com/waftlord/mc-turbo-midi/releases/tag/v1.0.3). It contains both application images in `build/`. Unpack the package and open a terminal in the folder containing `SHA256SUMS`. On macOS run `shasum -a 256 -c SHA256SUMS`. On Linux run `sha256sum -c SHA256SUMS`. Both files should report **OK**. On Windows, run `Get-FileHash -Algorithm SHA256 .\build\*.hex | Format-List Path,Hash` in PowerShell and compare each result with the corresponding line in `SHA256SUMS`. Keep the two images and the manifest together. The flat assets attached to a published release use that release's own manifest.
+**v1.0.4-rc.1** is the test release for DIN recovery after a Machinedrum reset or a long idle period. An installed matched v1.0.3 or v1.0.2 dual bridge needs only the ATmega2560 application. The boot splash reads **1.0.4 RC1**. [Download the test release](https://github.com/waftlord/mc-turbo-midi/releases/tag/v1.0.4-rc.1) · [Flash, test and roll back](TEST_FIRMWARE.md)
+
+The bridge replaces the full MCL application. The test package contains both application images in `build/`. Unpack it and open a terminal in the folder containing `SHA256SUMS`. On macOS run `shasum -a 256 -c SHA256SUMS`. On Linux run `sha256sum -c SHA256SUMS`. Both files should report **OK**. On Windows, run `Get-FileHash -Algorithm SHA256 .\build\*.hex | Format-List Path,Hash` in PowerShell and compare each result with the corresponding line in `SHA256SUMS`. Keep the two images and the manifest together. [Previous stable v1.0.3 package](https://github.com/waftlord/mc-turbo-midi/releases/tag/v1.0.3)
 
 For an offline install, have AVRDUDE available for the 2560 serial upload and `dfu-programmer` on macOS/Linux for the 16U2. Windows users also need the official USB bundle's DFU driver and tool. Keep an extracted copy of the USB bundle for serial recovery and the stock USB image. Download the full MCL application as well if you plan to restore it. [Official MCL 5.02 application and USB downloads](https://github.com/jmamma/MCL/releases/tag/5.02)
 
@@ -14,7 +16,7 @@ For an offline install, have AVRDUDE available for the 2560 serial upload and `d
 | --- | --- |
 | Full MCL or a stock USB-to-serial Mega 2560 DIY | Upload the 2560 application, then install the dual-port 16U2 image using hardware DFU. |
 | Dual bridge v1.0.0 or v1.0.1 with its matched USB firmware | Upload the 2560 application, then install the included 16U2 image using hardware DFU. Both releases shipped the same older USB image. The included USB image fixes USB control handling under load. |
-| Dual bridge v1.0.2 or an audit candidate with verified 16U2 image `85941b0d…` | Upload only the ATmega2560 application. The 16U2 firmware already matches v1.0.3. |
+| Dual bridge v1.0.2, v1.0.3 or a candidate with verified 16U2 image `85941b0d…` | Upload only the ATmega2560 application. The USB firmware already matches this candidate. |
 | Unknown or mismatched pair | Use the 2560 serial and 16U2 hardware DFU steps below to establish a known pair. |
 
 **Upload the ATmega2560 application**
@@ -51,7 +53,7 @@ Each port shows its settled DIN rate in large type. **READY** means the bridge c
 
 For a Machinedrum OS update, connect both DIN cables and enter **READY TO RECEIVE MIDI UPGRADE**. Start Turbo on that port and wait for the OLED to show **TURBO** before sending the OS file. With the default 8× cap, the bridge tries 8×, 4× and 2× in descending order until the receiver confirms a rate. [Upgrade-mode protocol and hardware results](PROTOCOL.md#machinedrum-midi-upgrade)
 
-**WAIT USB** indicates the USB connection is unavailable. **NO TURBO** indicates the negotiation failed. **DIN ERR**, **RX FULL**, **TX FULL**, and **USB ERR** take priority. Restart an interrupted transfer from its beginning after the port recovers.
+**WAIT USB** indicates the USB connection is unavailable. **NO TURBO** indicates the negotiation failed. **DIN ERR**, **RX FULL**, **TX FULL**, and **USB ERR** take priority. A clean complete incoming message clears a DIN receive warning. DIN ERR also expires after two seconds without another reported framing fault. Restart an interrupted transfer from its beginning after the port recovers. [Per-port diagnostic counters](PROTOCOL.md#per-port-control)
 
 **If an upload fails**
 
@@ -69,6 +71,7 @@ Each earlier release has its original firmware downloads and matching SHA-256 ma
 
 | Version | Downloads | Checksums |
 | --- | --- | --- |
+| v1.0.3 (stable rollback) | [Firmware and complete installation ZIP](https://github.com/waftlord/mc-turbo-midi/releases/tag/v1.0.3) | [SHA256SUMS](https://github.com/waftlord/mc-turbo-midi/releases/download/v1.0.3/SHA256SUMS) |
 | v1.0.2 | [Firmware and complete installation ZIP](https://github.com/waftlord/mc-turbo-midi/releases/tag/v1.0.2) | [SHA256SUMS](https://github.com/waftlord/mc-turbo-midi/releases/download/v1.0.2/SHA256SUMS) |
 | v1.0.1 | [Firmware images](https://github.com/waftlord/mc-turbo-midi/releases/tag/v1.0.1) | [SHA256SUMS](https://github.com/waftlord/mc-turbo-midi/releases/download/v1.0.1/SHA256SUMS) |
 | v1.0.0 | [Firmware images](https://github.com/waftlord/mc-turbo-midi/releases/tag/v1.0.0) | [SHA256SUMS](https://github.com/waftlord/mc-turbo-midi/releases/download/v1.0.0/SHA256SUMS) |

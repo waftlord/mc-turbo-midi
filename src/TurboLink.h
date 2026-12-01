@@ -10,6 +10,7 @@ class TurboLink {
   static constexpr uint8_t maximumSpeed = 7;
   static constexpr uint8_t fastTestSpeed = 8;
   static constexpr uint8_t fastTestCapability = 1 << (fastTestSpeed - 2);
+  enum class Fallback : uint8_t { None, PeerTimeout, UartError, Requested };
 
   TurboLink(bool (*sendDin)(const uint8_t*, uint8_t), bool (*dinTxIdle)(),
             void (*setDinRate)(uint8_t), void (*notifySpeed)(uint8_t),
@@ -19,6 +20,7 @@ class TurboLink {
   void setLimit(uint8_t speedCode, uint32_t now);
   bool receive(const uint8_t* frame, uint8_t size, uint32_t now);
   void observeDinByte(uint8_t byte, uint32_t now);
+  void noteWireProgress(uint32_t now, bool activeSenseSeen);
   // Buffered data can refresh liveness without confirming the final baud rate.
   void noteDinActivity(uint32_t now) { lastDinByte_ = now; }
   // True when a framing error is contained within negotiation.
@@ -34,6 +36,7 @@ class TurboLink {
   bool pausePayload() const { return busy() && state_ != State::WaitNegotiation; }
   bool recovering() const { return state_ == State::Recovering; }
   bool failed() const { return failed_; }
+  Fallback lastFallback() const { return lastFallback_; }
 
  private:
   enum class State : uint8_t {
@@ -63,7 +66,8 @@ class TurboLink {
   };
 
   void enter(State state, uint32_t now);
-  void stop(uint32_t now, uint8_t restartLimit, bool failed, bool waitForPeer = true);
+  void stop(uint32_t now, uint8_t restartLimit, bool failed, bool waitForPeer = true,
+            Fallback cause = Fallback::Requested);
   void failNegotiation(uint32_t now, bool retry);
   void recover(uint32_t now, uint16_t quietMs);
   void setWireSpeed(uint8_t speedCode);
@@ -83,6 +87,7 @@ class TurboLink {
   uint32_t stateSince_ = 0;
   uint32_t lastFrameByte_ = 0;
   uint32_t lastDinByte_ = 0;
+  uint32_t lastWireProgress_ = 0;
   uint32_t lastSenseSent_ = 0;
   uint8_t hostLimit_ = maximumSpeed;
   uint8_t attemptLimit_ = maximumSpeed;
@@ -95,9 +100,11 @@ class TurboLink {
   bool awaitingFrame_ = false;
   bool initiator_ = false;
   bool upgradeReceiver_ = false;
+  bool sensingPeer_ = false;
   uint8_t higherTestForRate_ = 0;
   bool recoveryDrained_ = false;
   uint16_t recoveryQuietMs_ = 0;
   bool retryRequest_ = false;
   bool failed_ = false;
+  Fallback lastFallback_ = Fallback::None;
 };

@@ -1,0 +1,116 @@
+{
+  "p1": {
+    "din_to_usb_bytes": 24070,
+    "usb_to_din_bytes": 24068,
+    "din_to_usb_bytes_per_s": 11921,
+    "usb_to_din_bytes_per_s": 10662,
+    "din_rx_complete_to_usb_host_read_us": {
+      "p50": 561662.0,
+      "p95": 1008373.375,
+      "p99": 1046056.0,
+      "max": 1056256.688
+    },
+    "first_usb_out_bank_to_first_din_byte_us": 929660.75,
+    "usb_out_bank_admission_to_din_complete_us": {
+      "p50": 5013.562,
+      "p95": 869579.75,
+      "p99": 915739.625,
+      "max": 930961.062
+    },
+    "within_record_din_gap_us": {
+      "p50": 40.0,
+      "p95": 40.188,
+      "p99": 657.875,
+      "max": 1860.5
+    },
+    "within_record_gap_peak_to_peak_us": 1820.5
+  },
+  "p2": {
+    "din_to_usb_bytes": 24070,
+    "usb_to_din_bytes": 24068,
+    "din_to_usb_bytes_per_s": 11927,
+    "usb_to_din_bytes_per_s": 10661,
+    "din_rx_complete_to_usb_host_read_us": {
+      "p50": 561222.0,
+      "p95": 1006733.188,
+      "p99": 1043376.0,
+      "max": 1055896.688
+    },
+    "first_usb_out_bank_to_first_din_byte_us": 932058.875,
+    "usb_out_bank_admission_to_din_complete_us": {
+      "p50": 5110.188,
+      "p95": 872075.875,
+      "p99": 918173.125,
+      "max": 933360.25
+    },
+    "within_record_din_gap_us": {
+      "p50": 40.0,
+      "p95": 40.188,
+      "p99": 622.625,
+      "max": 1860.188
+    },
+    "within_record_gap_peak_to_peak_us": 1820.1875
+  },
+  "atmega2560": {
+    "execution_cycles": 36302915,
+    "isr_cycles": 12603460,
+    "isr_percent": 34.717,
+    "max_isr_cycles_by_vector": {
+      "0x44": 63,
+      "0x64": 55,
+      "0x68": 52,
+      "0x90": 73,
+      "0x94": 55,
+      "0xcc": 73,
+      "0xd0": 55
+    },
+    "max_stack_bytes_since_boot": 191,
+    "sram_gap_bytes_at_lowest_observed_sp": 5204,
+    "static_sram_reserved_bytes": 2797,
+    "flash_image_bytes": 23428,
+    "top_foreground_symbols_percent_of_cpu": {
+      "(anonymous namespace)::serviceUsbIn(unsigned long)": 13.073,
+      "(anonymous namespace)::Port::serviceDin(unsigned long)": 8.758,
+      "(anonymous namespace)::Port::readDin(unsigned long)": 8.344,
+      "bridgeReceive(BridgeReceiver*, unsigned char) [clone .constprop.2]": 8.046,
+      "(anonymous namespace)::serviceUsbOut(unsigned long)": 8.0,
+      "main": 4.573,
+      "(anonymous namespace)::Queue::pushEvent(unsigned char const*)": 3.316,
+      "(anonymous namespace)::Queue::pushThree(unsigned char const*)": 3.049
+    }
+  },
+  "atmega16u2": {
+    "execution_cycles": 36302912,
+    "isr_cycles": 7252658,
+    "isr_percent": 19.978,
+    "max_isr_cycles_by_vector": {
+      "0x3c": 94,
+      "0x5c": 61,
+      "0x60": 59
+    },
+    "max_stack_bytes_since_boot": 85,
+    "sram_gap_bytes_at_lowest_observed_sp": 13,
+    "static_sram_reserved_bytes": 414,
+    "flash_image_bytes": 11144
+  },
+  "queue_high_water_bytes": {
+    "main_link_rx": 81,
+    "uart0_tx": 66,
+    "din1_raw_rx": 7297,
+    "uart1_tx": 247,
+    "din2_raw_rx": 7288,
+    "uart2_tx": 250,
+    "p1_to_din": 7246,
+    "p1_to_host": 8088,
+    "p2_to_din": 7246,
+    "p2_to_host": 8088,
+    "usb_link_tx_exact": 53
+  },
+  "main_queue_samples": 4075,
+  "case": "stress",
+  "host_in_stall_ms": 128,
+  "sha256": {
+    "megacommand-diy-dual-atmega16u2-dfu.hex": "85941b0d4a84c804a2166eabf48617e059c6cfed9650e85a22aaa72806ef10df",
+    "megacommand-diy-dual-atmega2560-update.hex": "01694e68eb0779b9af6389ed8d4cfd850f5efaba041bf81d2ecee57755efb0b1"
+  }
+}

@@ -77,7 +77,7 @@ constexpr uint8_t glyphs[][5] PROGMEM = {
     {}, // @
     {0x7E, 0x11, 0x11, 0x11, 0x7E}, // A
     {0x7F, 0x49, 0x49, 0x49, 0x36}, // B
-    {}, // C
+    {0x3E, 0x41, 0x41, 0x41, 0x22}, // C
     {0x7F, 0x41, 0x41, 0x22, 0x1C}, // D
     {0x7F, 0x49, 0x49, 0x49, 0x41}, // E
     {0x7F, 0x09, 0x09, 0x09, 0x01}, // F
@@ -183,6 +183,7 @@ void Panel::begin() {
         showUsbUpdate();
     } else {
         drawText(10, 0, "MCL TURBO", 2);
+        drawText(37, 17, "1.0.4 RC1", 1);
         drawProgress(progressInterior / 3);
         nextByte_ = 0;
     }
@@ -374,6 +375,10 @@ void Panel::drawText(uint8_t x, uint8_t y, const char *text, uint8_t scale) {
     // Single-height glyphs can shift down one pixel within the page.
     const uint8_t shift = y & 1;
     for (; *text && x + 5 * scale <= width; ++text, x += 6 * scale) {
+        if (*text == '.' && scale == 1) {
+            row[x + 2] |= 0x40 << shift;
+            continue;
+        }
         if (*text < '0' || *text > 'Y') continue;
         const uint8_t *glyph = glyphs[*text - '0'];
         uint8_t *out = row + x;

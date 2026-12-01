@@ -187,6 +187,7 @@ void deliver(unsigned from, unsigned to, TurboLink &target, uint32_t now) {
     };
     ControlFilter parser(MidiSide::Din);
     for (auto byte : tx) {
+        if (byte == 0xfe) target.noteWireProgress(now, true);
         target.observeDinByte(byte, now);
         parser.accept(byte, now, [](uint8_t) {}, deliverControl);
     }
@@ -213,7 +214,7 @@ void testIndependentTurboAndFallback() {
     assert(second.speed() == 1 && second.failed() && !second.busy());
     assert(endpoints[1].rate == 1 && endpoints[1].reported == 1);
     for (uint32_t now = 1000; now < 1900; ++now) first.tick(now);
-    assert(first.speed() == 1 && first.failed() && !first.busy());
+    assert(first.speed() == 1 && !first.failed() && !first.busy());
     assert(endpoints[0].rate == 1 && endpoints[0].reported == 1);
 }
 
@@ -263,7 +264,7 @@ void testTwoDifferentRates() {
         assert(first.speed() == 4 && firstPeer.speed() == 4);
     }
     assert(missedRequest && second.speed() == 7 && secondPeer.speed() == 7);
-    assert(!second.reportTransportError(2900, true) && second.failed());
+    assert(!second.reportTransportError(2900, true) && second.recovering() && !second.failed());
 }
 
 void testIndependentFinalRateConfirmation() {
@@ -496,7 +497,7 @@ void testMachinedrumUpgradeReceiver() {
             link.observeDinByte(0xfe, 30);
             assert(link.speed() == cap && !link.busy());
             for (unsigned now = 31; now <= 700; ++now) link.tick(now);
-            assert(link.failed() && link.speed() == 1);
+            assert(!link.failed() && link.speed() == 1);
             continue;
         }
         link.tick(327);
