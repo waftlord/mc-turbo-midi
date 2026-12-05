@@ -264,7 +264,9 @@ void testTwoDifferentRates() {
         assert(first.speed() == 4 && firstPeer.speed() == 4);
     }
     assert(missedRequest && second.speed() == 7 && secondPeer.speed() == 7);
-    assert(!second.reportTransportError(2900, true) && second.recovering() && !second.failed());
+    assert(!second.reportTransportError(2900, true) && !second.recovering() && second.pauseOutput());
+    second.noteWireProgress(2901, true);
+    assert(second.speed() == 7 && !second.pauseOutput() && !second.failed());
 }
 
 void testIndependentFinalRateConfirmation() {
@@ -320,21 +322,21 @@ void testIndependentFinalRateConfirmation() {
         assert(links[monomachine]->recovering() && links[capable]->speed() == 7);
         auto &retry = *links[monomachine];
         retry.tick(27);
-        retry.tick(377);
-        retry.tick(378);
-        receive(retry, 0x11, {0x7f, 1, 0x0f, 0}, 380);
-        retry.tick(380);
-        receive(retry, 0x13, {}, 385);
-        retry.tick(385);
+        retry.tick(477);
+        retry.tick(478);
+        receive(retry, 0x11, {0x7f, 1, 0x0f, 0}, 480);
+        retry.tick(480);
+        receive(retry, 0x13, {}, 485);
+        retry.tick(485);
         assert(endpoints[monomachine].rate == 8 && retry.speed() == 1);
-        assert(retry.reportTransportError(386, true));
+        assert(retry.reportTransportError(486, true));
         assert(retry.recovering());
-        retry.tick(386);
-        retry.tick(736);
-        retry.tick(737);
+        retry.tick(486);
+        retry.tick(936);
+        retry.tick(937);
         endpoints[monomachine].tx.clear();
-        receive(retry, 0x11, {0x7f, 1, 0x0f, 0}, 740);
-        retry.tick(740);
+        receive(retry, 0x11, {0x7f, 1, 0x0f, 0}, 940);
+        retry.tick(940);
         assert(endpoints[monomachine].tx == message(0, {0x12, 4, 4}));
         assert(endpoints[capable].rate == 7 && links[capable]->speed() == 7);
     }
@@ -430,14 +432,14 @@ void testCancelAfterPeerAcknowledges() {
     assert(link.recovering() && link.pausePayload());
     link.tick(8);
     link.setLimit(2, 12);
-    link.tick(357);
+    link.tick(457);
     assert(link.recovering() && endpoints[0].tx.empty());
-    link.tick(358);
-    link.tick(359);
+    link.tick(458);
+    link.tick(459);
     assert(endpoints[0].tx == message(0, {0x10}));
     // An answer supporting only a rate outside our cap leaves 1x usable.
     const auto unsupported = message(0, {0x11, 0x20, 0, 0x20, 0});
-    assert(link.receive(unsupported.data(), unsupported.size(), 363));
+    assert(link.receive(unsupported.data(), unsupported.size(), 463));
     assert(link.failed() && !link.busy() && link.speed() == 1);
 }
 
@@ -465,11 +467,11 @@ void testMachinedrumUpgradeReceiver() {
         assert(endpoints[0].tx == message(0, {0x12, cap, cap}));
         if (attempt.reply == RequiresHigherTest) {
             endpoints[0].tx.clear();
-            for (unsigned now = 5; now <= 410; ++now) link.tick(now);
+            for (unsigned now = 5; now <= 510; ++now) link.tick(now);
             assert(endpoints[0].tx == message(0, {0x10}));
             endpoints[0].tx.clear();
-            receive(answer, 411);
-            link.tick(411);
+            receive(answer, 511);
+            link.tick(511);
             assert(endpoints[0].tx == message(0, {0x12, 7, 4}));
             continue;
         }
@@ -484,7 +486,7 @@ void testMachinedrumUpgradeReceiver() {
             link.tick(61);
             assert(endpoints[0].rate == cap && endpoints[0].tx == message(0, {0x12, 1, 1}));
             link.tick(62);
-            link.tick(413);
+            link.tick(513);
             assert(link.failed() && endpoints[0].rate == 1 && !link.busy());
             continue;
         }
@@ -520,7 +522,7 @@ void testMachinedrumUpgradeReceiver() {
         link.tick(1001);
         assert(endpoints[0].rate == cap && endpoints[0].tx == message(0, {0x12, 1, 1}));
         link.tick(1002);
-        link.tick(1353);
+        link.tick(1453);
         assert(link.speed() == 1 && endpoints[0].rate == 1 && !link.busy());
     }
 }
@@ -547,6 +549,46 @@ void testNoFinalRateConfirmationRetriesLower() {
     assert(initiator.speed() == 4 && responder.speed() == 4);
 }
 
+void testManualReconnectAfterPeerReset() {
+    for (auto &endpoint : endpoints) endpoint = Endpoint{};
+    TurboLink first(send<0>, idle, setRate<0>, report<0>);
+    TurboLink second(send<1>, idle, setRate<1>, report<1>);
+    TurboLink peer(send<2>, idle, setRate<2>, report<2>);
+    TurboLink otherPeer(send<3>, idle, setRate<3>, report<3>);
+    first.setLimit(4, 0);
+    second.setLimit(2, 0);
+    bool sawFallback = false;
+    for (uint32_t now = 0; now < 9000; ++now) {
+        if (now == 1000) {
+            // The MD loses its negotiated rate and is unavailable while booting.
+            peer = TurboLink(send<2>, idle, setRate<2>, report<2>);
+            endpoints[2] = Endpoint{};
+        }
+        if (now == 6000) first.setLimit(4, now);
+        first.tick(now);
+        second.tick(now);
+        peer.tick(now);
+        otherPeer.tick(now);
+        if (now >= 1000 && now < 5500) {
+            endpoints[0].tx.clear();
+            endpoints[2].tx.clear();
+            if (now >= 1400) {
+                assert(first.speed() == 1 && endpoints[0].rate == 1);
+                sawFallback = true;
+            }
+        } else {
+            if (now >= 5500 && now < 6000) assert(first.speed() == 1 && endpoints[0].tx.empty());
+            deliver(0, 2, peer, now);
+            deliver(2, 0, first, now);
+        }
+        deliver(1, 3, otherPeer, now);
+        deliver(3, 1, second, now);
+        if (now >= 1000) assert(second.speed() == 2 && otherPeer.speed() == 2);
+    }
+    assert(sawFallback && first.speed() == 4 && peer.speed() == 4);
+    assert(first.limit() == 4 && !first.busy());
+}
+
 int main() {
     testForwarding();
     testControlIsolation();
@@ -560,4 +602,5 @@ int main() {
     testFastTestSerial();
     testSimultaneousRequestsSettleAndCanBeRetried();
     testNoFinalRateConfirmationRetriesLower();
+    testManualReconnectAfterPeerReset();
 }

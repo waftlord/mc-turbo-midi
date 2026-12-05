@@ -6,9 +6,9 @@
 
 ## Install on MegaCommand DIY
 
-**v1.0.4-rc.1** is the test release for DIN recovery after a Machinedrum reset or a long idle period. An installed matched v1.0.3 or v1.0.2 dual bridge needs only the ATmega2560 application. The boot splash reads **1.0.4 RC1**. [Download the test release](https://github.com/waftlord/mc-turbo-midi/releases/tag/v1.0.4-rc.1) · [Flash, test and roll back](TEST_FIRMWARE.md)
+**v1.0.4 is the current stable release.** It keeps Turbo established during ordinary idle and recoverable receive faults, following the original TM-1's receive-activity policy. After a Machinedrum power cycle, the bridge returns quietly to 1×; enable Turbo again with PAGE/SHIFT or an explicit host rate request. The boot splash reads **1.0.4**. [Download v1.0.4](https://github.com/waftlord/mc-turbo-midi/releases/tag/v1.0.4) · [Release notes and verification](RELEASE_NOTES.md) · [Link stability and peer loss](PROTOCOL.md#link-stability-and-peer-loss)
 
-The bridge replaces the full MCL application. The test package contains both application images in `build/`. Unpack it and open a terminal in the folder containing `SHA256SUMS`. On macOS run `shasum -a 256 -c SHA256SUMS`. On Linux run `sha256sum -c SHA256SUMS`. Both files should report **OK**. On Windows, run `Get-FileHash -Algorithm SHA256 .\build\*.hex | Format-List Path,Hash` in PowerShell and compare each result with the corresponding line in `SHA256SUMS`. Keep the two images and the manifest together. [Previous stable v1.0.3 package](https://github.com/waftlord/mc-turbo-midi/releases/tag/v1.0.3)
+The bridge replaces the full MCL application. Download and unpack the complete installation ZIP from the release; it contains both firmware images, source, the DFU header photo, tests and licenses. Open a terminal in the extracted folder containing `SHA256SUMS`. On macOS run `shasum -a 256 -c SHA256SUMS`. On Linux run `sha256sum -c SHA256SUMS`. Both files should report **OK**. On Windows, run `Get-FileHash -Algorithm SHA256 .\build\*.hex | Format-List Path,Hash` in PowerShell and compare each result with the corresponding line in `SHA256SUMS`. Keep the two images and the manifest together. [Previous versions and rollback](#release-archive)
 
 For an offline install, have AVRDUDE available for the 2560 serial upload and `dfu-programmer` on macOS/Linux for the 16U2. Windows users also need the official USB bundle's DFU driver and tool. Keep an extracted copy of the USB bundle for serial recovery and the stock USB image. Download the full MCL application as well if you plan to restore it. [Official MCL 5.02 application and USB downloads](https://github.com/jmamma/MCL/releases/tag/5.02)
 
@@ -16,7 +16,7 @@ For an offline install, have AVRDUDE available for the 2560 serial upload and `d
 | --- | --- |
 | Full MCL or a stock USB-to-serial Mega 2560 DIY | Upload the 2560 application, then install the dual-port 16U2 image using hardware DFU. |
 | Dual bridge v1.0.0 or v1.0.1 with its matched USB firmware | Upload the 2560 application, then install the included 16U2 image using hardware DFU. Both releases shipped the same older USB image. The included USB image fixes USB control handling under load. |
-| Dual bridge v1.0.2, v1.0.3 or a candidate with verified 16U2 image `85941b0d…` | Upload only the ATmega2560 application. The USB firmware already matches this candidate. |
+| Dual bridge v1.0.2, v1.0.3 or a candidate with verified 16U2 image `85941b0d…` | Upload only the ATmega2560 application. The USB firmware already matches v1.0.4. |
 | Unknown or mismatched pair | Use the 2560 serial and 16U2 hardware DFU steps below to establish a known pair. |
 
 **Upload the ATmega2560 application**
@@ -67,11 +67,12 @@ Enter PAGE-held serial update mode and write the full MCL application (for examp
 
 ## Release archive
 
-Each earlier release has its original firmware downloads and matching SHA-256 manifest.
+Superseded releases retain their original tags, firmware downloads and matching SHA-256 manifests. Use v1.0.4 for new installations; the versions below are kept for rollback and comparison.
 
 | Version | Downloads | Checksums |
 | --- | --- | --- |
-| v1.0.3 (stable rollback) | [Firmware and complete installation ZIP](https://github.com/waftlord/mc-turbo-midi/releases/tag/v1.0.3) | [SHA256SUMS](https://github.com/waftlord/mc-turbo-midi/releases/download/v1.0.3/SHA256SUMS) |
+| v1.0.4-rc.1 (superseded test release) | [Firmware and complete installation ZIP](https://github.com/waftlord/mc-turbo-midi/releases/tag/v1.0.4-rc.1) | [SHA256SUMS](https://github.com/waftlord/mc-turbo-midi/releases/download/v1.0.4-rc.1/SHA256SUMS) |
+| v1.0.3 (previous stable) | [Firmware and complete installation ZIP](https://github.com/waftlord/mc-turbo-midi/releases/tag/v1.0.3) | [SHA256SUMS](https://github.com/waftlord/mc-turbo-midi/releases/download/v1.0.3/SHA256SUMS) |
 | v1.0.2 | [Firmware and complete installation ZIP](https://github.com/waftlord/mc-turbo-midi/releases/tag/v1.0.2) | [SHA256SUMS](https://github.com/waftlord/mc-turbo-midi/releases/download/v1.0.2/SHA256SUMS) |
 | v1.0.1 | [Firmware images](https://github.com/waftlord/mc-turbo-midi/releases/tag/v1.0.1) | [SHA256SUMS](https://github.com/waftlord/mc-turbo-midi/releases/download/v1.0.1/SHA256SUMS) |
 | v1.0.0 | [Firmware images](https://github.com/waftlord/mc-turbo-midi/releases/tag/v1.0.0) | [SHA256SUMS](https://github.com/waftlord/mc-turbo-midi/releases/download/v1.0.0/SHA256SUMS) |
@@ -80,6 +81,6 @@ Each earlier release has its original firmware downloads and matching SHA-256 ma
 
 With PlatformIO Core and Python 3.9+, download `megacmd_usb_dfu_1.0.4.zip` from [MCL 5.00](https://github.com/jmamma/MCL/releases/tag/5.00), then run `python3 tools/build_package.py --bundle /path/to/megacmd_usb_dfu_1.0.4.zip`.
 
-See the [v1.0.2 firmware audit and measurements](AUDIT.md), [v1.0.1 SysEx bench results](BENCH_SYSEX.md) and [regression instructions](tests/README.md).
+See the [current release notes](RELEASE_NOTES.md), [TM-1 reference analysis](TM1_REFERENCE.md), [v1.0.2 firmware audit and measurements](AUDIT.md), [v1.0.1 SysEx bench results](BENCH_SYSEX.md) and [regression instructions](tests/README.md).
 
 [License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

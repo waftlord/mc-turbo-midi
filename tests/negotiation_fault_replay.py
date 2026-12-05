@@ -15,8 +15,8 @@ def check_upgrade_receiver(bench):
     port = 1
     answer = command(0x11, bytes.fromhex('7f 00 00 00'))
     pattern = bytes.fromhex('55 55 55 55 00 00 00 00')
-    # Cold-boot default cap, using the same probe as a host Turbo button.
-    bench.send_host((port, bench.packetize(bytes.fromhex('f0 00 20 3c 04 00 01 f7'))))
+    # C6/TM-1 set-rate command explicitly enables Turbo; a query only reports.
+    request(bench, port, 7)
     bench.run(10)
     assert_bytes(bench.output_din(port), command(0x10), 'startup discovery')
     bench.clear()
@@ -30,7 +30,7 @@ def check_upgrade_receiver(bench):
     assert_bytes(bench.output_din(port), bytes(16) + command(0x14, pattern), '8x test')
     bench.clear()
     # As on the physical receiver, no first test result comes back at 8x.
-    bench.run(395)
+    bench.run(495)
     expected = command(0x12, bytes((1, 1))) + command(0x10)
     assert_bytes(bench.output_din(port, remove_sense=True), expected, 'rediscover at 1x')
     assert bench.divisor(port) == 31 and speed_report(7) not in bench.read_host(port)
@@ -59,7 +59,7 @@ def check_upgrade_receiver(bench):
     assert bench.divisor(port) == 7
     bench.clear()
     request(bench, port, 1)
-    bench.run(390)
+    bench.run(490)
     assert_bytes(bench.output_din(port, remove_sense=True), command(0x12, bytes((1, 1))), 'return to 1x')
     assert_bytes(bench.read_host(port), speed_report(1), '1x restored')
     bench.status(1)
@@ -130,7 +130,7 @@ def main():
     # Port 1 disconnects. Port 2 continues receiving notes between keepalives.
     for i in range(4):
         bench.input_din(2, bytes((0xfe, 0x90, 50 + i, 100)))
-        bench.run(85)
+        bench.run(110)
     assert bench.divisor(1) == 31 and bench.divisor(2) == 7
     assert_bytes(bench.read_host(1), speed_report(1), 'disconnected peer rate')
     expected = b''.join(bytes((0x90, 50 + i, 100)) for i in range(4))

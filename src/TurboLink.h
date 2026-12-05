@@ -34,6 +34,7 @@ class TurboLink {
   bool selectedFastTest() const { return testSpeed_ == fastTestSpeed; }
   bool busy() const;
   bool pausePayload() const { return busy() && state_ != State::WaitNegotiation; }
+  bool pauseOutput() const { return awaitingCleanPeer_ || pausePayload(); }
   bool recovering() const { return state_ == State::Recovering; }
   bool failed() const { return failed_; }
   Fallback lastFallback() const { return lastFallback_; }
@@ -106,5 +107,6 @@ class TurboLink {
   uint16_t recoveryQuietMs_ = 0;
   bool retryRequest_ = false;
   bool failed_ = false;
+  bool awaitingCleanPeer_ = false;
   Fallback lastFallback_ = Fallback::None;
 };

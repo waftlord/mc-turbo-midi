@@ -28,7 +28,10 @@ constexpr uint8_t localCapabilities = capabilityBit(2) | capabilityBit(4) |
                                       capabilityBit(TurboLink::maximumSpeed);
 constexpr uint16_t senseInterval = 150;
 constexpr uint16_t senseTimeout = 300;
-constexpr uint16_t recoveryInterval = 350;
+// The TM-1's quantized receive watchdog allows about 400 ms, enough for
+// one missed 150 ms sensing byte plus jitter. Handshake timing stays separate.
+constexpr uint16_t peerLossTimeout = 400;
+constexpr uint16_t recoveryInterval = 450;
 // Even a full 256-byte UART TX ring drains in under 83 ms at 1x.
 constexpr uint16_t drainTimeout = 100;
 constexpr uint16_t restartRetryInterval = 1200;
@@ -57,6 +60,7 @@ bool TurboLink::busy() const {
 }
 
 void TurboLink::enter(State state, uint32_t now) {
+  awaitingCleanPeer_ = false;
   if (state == State::Normal || state == State::SendAnswer) higherTestForRate_ = 0;
   if (state == State::SendRequest || state == State::SendAnswer) {
     upgradeReceiver_ = false;
@@ -312,6 +316,7 @@ uint8_t TurboLink::byteTimeout() const {
 
 void TurboLink::noteWireProgress(uint32_t now, bool activeSenseSeen) {
   if (state_ != State::Active) return;
+  awaitingCleanPeer_ = false;
   lastWireProgress_ = now;
   lastDinByte_ = now;
   if (activeSenseSeen) {
@@ -341,6 +346,12 @@ void TurboLink::observeDinByte(uint8_t byte, uint32_t now) {
 
 bool TurboLink::reportTransportError(uint32_t now, bool framingOnly) {
   if (state_ == State::Normal) return false;
+  if (state_ == State::Active) {
+    // A damaged byte is not proof that the peer changed baud. Hold payload
+    // until fresh wire activity recovers it or the ordinary watchdog expires.
+    awaitingCleanPeer_ = true;
+    return false;
+  }
   if (framingOnly && ((state_ == State::WaitAnswer && retryRequest_) ||
       state_ == State::WaitAck || state_ == State::Settling || state_ == State::WaitPeer ||
       state_ == State::WaitUpgradeAnswer)) {
@@ -457,8 +468,9 @@ void TurboLink::tick(uint32_t now) {
       return;
     case State::Active:
       // The upgrade receiver polls for the next SysEx and sends no idle MIDI.
-      if (!upgradeReceiver_ && now - (sensingPeer_ ? lastWireProgress_ : lastDinByte_) > senseTimeout) {
-        stop(now, 0, false, false, Fallback::PeerTimeout);
+      if (!upgradeReceiver_ && now - (sensingPeer_ ? lastWireProgress_ : lastDinByte_) > peerLossTimeout) {
+        stop(now, 0, false, false,
+             awaitingCleanPeer_ ? Fallback::UartError : Fallback::PeerTimeout);
       } else if (now - lastSenseSent_ >= senseInterval && sendDin_(&activeSense, 1)) {
         lastSenseSent_ = now;
       }

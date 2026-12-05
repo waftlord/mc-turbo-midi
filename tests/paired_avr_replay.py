@@ -329,7 +329,7 @@ class Bench:
         request = bytes.fromhex('f0 00 20 3c 04 00 03 01 f7')
         events = self.packetize(request)
         self.send_host((1, events), (2, events))
-        self.run(390)
+        self.run(490)
         for port in (1, 2):
             assert self.divisor(port) == 31
             assert_bytes(self.read_host(port), speed_report(1), f'port {port} return to 1x')

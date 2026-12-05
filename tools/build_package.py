@@ -30,7 +30,8 @@ def build(bundle: Path, output: Path, pio: str) -> None:
             shutil.copytree(ROOT / folder, snapshot / folder,
                             ignore=shutil.ignore_patterns(".DS_Store", "__pycache__"))
         for name in ("README.md", "PROTOCOL.md", "BENCH_SYSEX.md", "AUDIT.md",
-                     "TEST_FIRMWARE.md", "DIN_RECOVERY_AUDIT.md", "LICENSE",
+                     "TEST_FIRMWARE.md", "DIN_RECOVERY_AUDIT.md", "RELEASE_NOTES.md",
+                     "TM1_REFERENCE.md", "LICENSE",
                      "THIRD_PARTY_NOTICES.md", "platformio.ini"):
             shutil.copy2(ROOT / name, snapshot / name)
         with ZipFile(bundle) as upstream:

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Verify idle/reset recovery on the paired v1.0.4 candidate HEX images."""
+"""Verify idle/reset recovery on the paired v1.0.4 HEX images."""
 import argparse
 
-from paired_avr_replay import CYCLES_PER_MS, STATUS, assert_bytes, replay_args, speed_report, start_bench
+from paired_avr_replay import CYCLES_PER_MS, STATUS, assert_bytes, command, replay_args, speed_report, start_bench
 from panel_replay import capture_oled, check_port
 
 
@@ -12,7 +12,7 @@ def diagnostics(bench, port, rate, fallback):
     bench.send_host((port, bench.packetize(request)))
     bench.run(12)
     reply = bench.read_host(port)
-    prefix = bytes.fromhex('f0 7d 4d 43 4c 01 05 01 00 04 01') + bytes((rate, fallback))
+    prefix = bytes.fromhex('f0 7d 4d 43 4c 01 05 01 00 04 00') + bytes((rate, fallback))
     assert len(reply) == 18 and reply.startswith(prefix) and reply[-1] == 0xf7, reply.hex()
     assert not bench.read_host(3 - port) and not bench.output_din(port, remove_sense=True)
     bench.clear()
@@ -25,6 +25,12 @@ def verify_music(bench):
         incoming = bytes((0x90, 36 + port, 100))
         outgoing = bytes((0x91, 60 + port, 80))
         bench.input_din(port, incoming)
+        # New notes may overlap a future keepalive schedule. The UART model
+        # consumes this deque in time order, so merge them before replaying.
+        queue = bench.main.inputs[port]
+        ordered = sorted(queue, key=lambda event: event[0])
+        queue.clear()
+        queue.extend(ordered)
         bench.send_host((port, bytes((9,)) + outgoing))
     bench.run(14)
     for port in (1, 2):
@@ -123,17 +129,20 @@ def wrong_baud(bench):
             if value >= 0xf8:
                 expected[port].append(value)
         bench.run(150)
-        if i >= 1:
-            assert (bench.divisor(1), bench.divisor(2)) == (31, 31)
+        assert (bench.divisor(1), bench.divisor(2)) == (15, 7)
+    # A TM-1 also treats these valid-looking characters as activity. Once
+    # the wire is quiet, both ends recover normally; a power-off supplies it.
+    bench.run(445)
+    assert (bench.divisor(1), bench.divisor(2)) == (31, 31)
     for port in (1, 2):
         got = bench.read_host(port)
         assert got.count(speed_report(1)) == 1
         assert_bytes(got.replace(speed_report(1), b''), expected[port], 'correct post-reset observations')
-    assert 0 < expected[1].count(0xf8) <= 2
+    assert expected[1].count(0xf8) == 8
     bench.status(1)
     verify_music(bench)
     assert diagnostics(bench, 1, 1, 1) == (0, 0, 0, 0)
-    print('Continuous wrong-baud sense: P1 and P2 returned to 1x within 320 ms; subsequent FE and notes exact.',
+    print('TM-1 parity: valid-looking reset aliases count as activity; a quiet gap restored both ports to 1x.',
           flush=True)
 
 
@@ -146,7 +155,7 @@ def partial_message_at_reset(bench):
     assert not bench.read_host(1)
     assert_bytes(bench.read_host(2), bytes.fromhex('f0 7d 31'), 'partial group before loss')
     bench.clear()
-    bench.run(345)
+    bench.run(445)
     assert (bench.divisor(1), bench.divisor(2)) == (31, 31)
     assert_bytes(bench.read_host(1), speed_report(1), 'P1 fallback')
     assert_bytes(bench.read_host(2), bytes.fromhex('32 f7') + speed_report(1), 'P2 recovery boundary')
@@ -211,12 +220,13 @@ def outgoing_dump_at_reset(bench):
     bench.input_din(1, b'\x00', fault=0x10)
     bench.run(10)
     bench.send_host((1, bytes.fromhex('07 35 36 f7 09 90 43 55')))
-    bench.run(210)
-    assert not bench.output_din(1) and bench.divisor(1) == 7
+    bench.run(190)
+    # Turbo keepalives continue while output payload waits for clean input.
+    assert not bench.output_din(1, remove_sense=True) and bench.divisor(1) == 7
     bench.run(180)
     assert bench.divisor(1) == 31
     assert_bytes(bench.read_host(1), speed_report(1), 'fallback after a framing fault')
-    assert_bytes(bench.output_din(1), bytes.fromhex('90 43 55'), 'fresh note after discarded suffix')
+    assert_bytes(bench.output_din(1, remove_sense=True), bytes.fromhex('90 43 55'), 'fresh note after discarded suffix')
     verify_music(bench)
     assert diagnostics(bench, 1, 1, 2) == (1, 0, 0, 0)
     print('4x dump interrupted: no orphan tail reached 1x; next complete note exact.', flush=True)
@@ -275,6 +285,94 @@ def live_peer_during_full_ring(bench):
           'and fresh bidirectional notes.', flush=True)
 
 
+def keep_other_port_alive(bench, duration=6000):
+    start = bench.main.cycles
+    bench.main.inputs[2].extend((start + ms * CYCLES_PER_MS, 0xfe, 0)
+                                for ms in range(100, duration + 1, 100))
+
+
+def quiet_loss_and_manual_restart(bench):
+    bench.negotiate(4)
+    keep_other_port_alive(bench)
+    bench.run(445)
+    assert bench.divisor(1) == 31 and bench.divisor(2) == 7
+    assert_bytes(bench.read_host(1), speed_report(1), 'peer loss returned to normal')
+    bench.clear()
+    bench.run(2300)
+    assert not bench.output_din(1, remove_sense=True), 'powered-off peer triggered a new negotiation'
+    assert not bench.read_host(1), 'quiet normal port repeated its report'
+    verify_music(bench)
+    bench.negotiate(4, (1,))  # only an explicit host request re-enables Turbo
+    verify_music(bench)
+    bench.assert_no_loss()
+    print('Peer loss returned quietly to 1x without repeated probes; explicit re-enable restored 4x; '
+          'the other port stayed at 4x.', flush=True)
+
+
+def live_fault_and_musical_activity(bench):
+    bench.negotiate(4)
+    keep_other_port_alive(bench)
+    bench.input_din(1, b'\xfe')
+    bench.run(5)
+    bench.clear()
+    # Model one corrupted sensing byte, including a gap beyond the nominal
+    # 300 ms deadline before a good sensing byte returns. No baud change is due.
+    bench.run(140)
+    bench.input_din(1, b'\x00', fault=0x10)
+    bench.run(170)
+    assert bench.divisor(1) == 7, 'a single lost sensing byte dropped Turbo'
+    bench.clear()
+    bench.send_host((1, bytes.fromhex('09 91 3c 50')))
+    bench.run(10)
+    assert not bench.output_din(1, remove_sense=True), 'payload escaped before clean peer confirmation'
+    bench.input_din(1, b'\xfe')
+    bench.run(20)
+    assert_bytes(bench.output_din(1, remove_sense=True), bytes.fromhex('91 3c 50'), 'held output resumed at 4x')
+    bench.clear()
+    # No further FE: clean channel and system-common payloads must refresh
+    # wire liveness, including running-status data after the first status.
+    incoming = [bytes.fromhex('90 3c 40'), bytes.fromhex('3d 41'),
+                bytes.fromhex('b0 07 55'), bytes.fromhex('08 56'),
+                bytes.fromhex('f1 21'), bytes.fromhex('f2 22 23'),
+                bytes.fromhex('f3 24'), bytes.fromhex('90 40 45')]
+    expected = [bytes.fromhex('90 3c 40'), bytes.fromhex('90 3d 41'),
+                bytes.fromhex('b0 07 55'), bytes.fromhex('b0 08 56'),
+                *incoming[4:]]
+    bench.input_din(1, b'\x00', fault=0x10)
+    bench.run(2)
+    for message in incoming:
+        bench.input_din(1, message)
+        bench.run(100)
+        assert bench.divisor(1) == bench.divisor(2) == 7, 'musical data did not sustain Turbo'
+    assert_bytes(bench.read_host(1), b''.join(expected), 'musical messages after a live framing fault')
+    bench.input_din(1, b'\xfe')
+    bench.run(10)
+    bench.clear()
+    # Clock-only is legitimate link activity under the TM-1 watchdog policy.
+    for _ in range(8):
+        bench.input_din(1, b'\xf8')
+        bench.run(100)
+        assert bench.divisor(1) == 7, 'clock-only traffic dropped Turbo'
+    assert_bytes(bench.read_host(1), b'\xf8' * 8, 'clock-only after sensing')
+    assert diagnostics(bench, 1, 4, 0) == (2, 0, 0, 0)
+    verify_music(bench)
+    bench.assert_no_loss()
+    print('Single corrupt FE plus >300 ms gap retained 4x, held output until clean FE, '
+          'then notes/controllers/system-common and clock-only traffic sustained Turbo without more FE.', flush=True)
+
+
+def legacy_query_is_read_only(bench):
+    query = bytes.fromhex('f0 00 20 3c 04 00 01 f7')
+    for port in (1, 2):
+        bench.clear()
+        bench.send_host((port, bench.packetize(query)))
+        bench.run(20)
+        assert_bytes(bench.read_host(port), speed_report(1), 'TM-1 rate query')
+        assert not bench.read_host(3 - port)
+        assert not bench.output_din(1) and not bench.output_din(2), 'rate query started negotiation'
+    print('Both TM-1 rate queries reported 1x on their own ports without sending DIN probes.', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     replay_args(parser)
@@ -282,7 +380,9 @@ def main():
              'wrong-baud': wrong_baud, 'reset-8x': reset_from_8x,
              'partial': partial_message_at_reset,
              'force-normal': force_normal, 'outgoing-dump': outgoing_dump_at_reset,
-             'suspend-flag': usb_suspend_flag, 'blocked-live': live_peer_during_full_ring}
+             'suspend-flag': usb_suspend_flag, 'blocked-live': live_peer_during_full_ring,
+             'quiet-loss': quiet_loss_and_manual_restart, 'live-fault': live_fault_and_musical_activity,
+             'tm1-query': legacy_query_is_read_only}
     parser.add_argument('--case', choices=cases)
     args = parser.parse_args()
     for name, check in cases.items():

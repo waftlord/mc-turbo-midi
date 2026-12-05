@@ -431,16 +431,9 @@ struct Port {
                 toDin.push(byte);
             }, [this](const uint8_t *frame, uint8_t size) {
                 if (frame[6] == 1) {
+                    // Like the TM-1, a rate query only reports. Enabling Turbo
+                    // requires a button press or an explicit host rate request.
                     report = true;
-                    // A TM-1 probe from C6 starts negotiation on an idle
-                    // link. The MegaCMD status-only query has no side effects.
-                    if (frame[1] == 0 && !turbo.busy() && !button &&
-                        turbo.speed() == TurboLink::normalSpeed && requestedLimit == noLimit &&
-                        turbo.limit() > TurboLink::normalSpeed) {
-                        requestedLimit = turbo.limit();
-                        requestedLimitFromHost = true;
-                        fault = Panel::Fault::None;
-                    }
                 } else if (frame[6] == 4) {
                     diagnosticsRequested = true;
                 } else if (frame[1] == 0x7d) {
@@ -486,13 +479,14 @@ struct Port {
     }
 
     void serviceWireEvidence(uint32_t now) {
-        uint8_t sense, dataStatus;
+        uint8_t sense;
         ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
             sense = uart.senseSeen;
-            dataStatus = uart.dataStatus;
             uart.senseSeen = uart.dataStatus = 0;
         }
-        if (sense || dataStatus == 0xf0) turbo.noteWireProgress(now, sense);
+        // Like the TM-1, every clean wire byte refreshes liveness. Bit 1 is
+        // set only when real FE was seen, not by ordinary traffic's bit 0.
+        if (sense) turbo.noteWireProgress(now, (sense & 2) != 0);
         if (fault == Panel::Fault::Din && now - lastDinFault >= 2000) fault = Panel::Fault::None;
     }
 
@@ -716,7 +710,7 @@ struct Port {
             if (!turbo.busy() || (turbo.recovering() && !fastTest())) fastTestOwner = noLimit;
         }
         if (turbo.pausePayload() && parser.sysex()) inputLoss = true;
-        if (turbo.pausePayload() || !linkReady || resetPending) return;
+        if (turbo.pauseOutput() || !linkReady || resetPending) return;
         if (awaitDinTxStatus) {
             if (!waitingForControl) discardOrphanOutput(now);
             if (awaitDinTxStatus) return;
@@ -775,7 +769,7 @@ struct Port {
             report = false;
         } else {
             if (toHost.free() < 24) return;
-            const uint8_t response[] = {0xf0, 0x7d, 0x4d, 0x43, 0x4c, 1, 5, 1, 0, 4, 1,
+            const uint8_t response[] = {0xf0, 0x7d, 0x4d, 0x43, 0x4c, 1, 5, 1, 0, 4, 0,
                 turbo.speed(), static_cast<uint8_t>(turbo.lastFallback()),
                 dinErrorCount, overrunCount, rxFullCount, usbResetCount, 0xf7};
             writeReport(response);

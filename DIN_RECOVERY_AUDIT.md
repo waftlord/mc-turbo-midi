@@ -1,5 +1,15 @@
 # MegaCMD DIN recovery after Machinedrum resets and long idle periods
 
+## v1.0.4 resolution: match the TM-1 live-link policy
+
+The historical findings and proposed RC1 response below are retained as evidence. The v1.0.4 release adopts the RC3 policy following inspection of the original TM-1 1.05 firmware: every clean incoming wire byte refreshes liveness, a receive fault does not immediately abandon the negotiated baud, the receive watchdog allows 400 ms, and peer loss returns quietly to 1× without background retries. A host rate query is read-only. Explicit re-enabling is required after an MD power cycle.
+
+This deliberately replaces RC1's stricter FE/SysEx-only reset-alias heuristic. Clock-only musical activity must not lose Turbo merely because no separate FE was sent. The trade-off is the same decoded-byte ambiguity as on the TM-1: continuous valid-looking wrong-baud bytes can hold a stale rate until a quiet gap. The new compiled regressions cover that behaviour, a quiet power-off, single faulty sensing bytes, channel/system traffic, and manual re-enabling. The original TM-1 archive/program hashes, timing deductions and analysis limits are recorded in [TM1_REFERENCE.md](TM1_REFERENCE.md). No original TM-1 binary is redistributed. [Current verification and release notes](RELEASE_NOTES.md)
+
+## Historical v1.0.3 findings and RC1 proposal
+
+The remaining findings and proposed criteria describe the earlier investigation. Their FE-only watchdog proposal was superseded by the policy above; the current regressions assert the v1.0.4 behaviour.
+
 **Recommendation for the next firmware update.** Make an ordinary Turbo port return to usable 31,250-baud MIDI when its peer restarts. Fix the per-port receive watchdog and discard partial MIDI messages at a confirmed rate loss. Update the OLED to distinguish a current fault from an earlier interruption. The release replay reproduced both a working port displaying `DIN ERR` and a port reporting Turbo while its modeled peer had already returned to 1×.
 
 **Baseline.** The local dual-port bridge at tag v1.0.3, commit `0352df6`. Both released HEX images passed the SHA-256 manifest. The paired AVR replay executes those images and inspects USB input, DIN output, UART divisors and, for the display test, the OLED pixels. A separate accelerated test exercises the production C++ link state machine. The installed version, Machinedrum mode and wire traffic from the reported incident are unknown. [v1.0.3 firmware checksums](https://github.com/waftlord/mc-turbo-midi/blob/v1.0.3/SHA256SUMS) · [Paired replay](tests/idle_reset_audit.py) · [Timer replay](tests/idle_time_audit.cpp)
@@ -72,7 +82,7 @@ Between transfers, send `F0 00 20 3C 04 00 03 01 F7` to the **affected MegaCMD U
 
 ## Run the recovery regressions
 
-The measurements above are the historical v1.0.3 baseline. In v1.0.4-rc.1 the replays assert recovery against those defects. From the dual-bridge checkout, run the following with Python 3.10+, AVR binutils and a host C++ compiler. [Candidate testing instructions](TEST_FIRMWARE.md)
+The measurements above are the historical v1.0.3 baseline. The current replays assert v1.0.4 recovery, including TM-1 activity semantics and quiet fallback after peer loss. From the dual-bridge checkout, run the following with Python 3.10+, AVR binutils and a host C++ compiler. [Candidate testing instructions](TEST_FIRMWARE.md)
 
 ```sh
 shasum -a 256 -c SHA256SUMS

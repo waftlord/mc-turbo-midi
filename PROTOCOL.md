@@ -12,10 +12,10 @@ Send these messages on the USB MIDI destination paired with the DIN port being c
 
 | Direction | Bytes | Meaning |
 | --- | --- | --- |
-| Host → bridge | `F0 00 20 3C 04 00 01 F7` | TM-1-compatible probe. Start Turbo on an idle port when its cap allows it, then report the settled DIN rate. An active link reports its current rate. |
+| Host → bridge | `F0 00 20 3C 04 00 01 F7` | TM-1-compatible read-only rate query. It never starts negotiation. Use the set-rate command or the panel to enable Turbo. |
 | Host → bridge | `F0 7D 4D 43 4C 01 01 F7` | Read the settled DIN rate without starting Turbo. |
-| Host → bridge | `F0 7D 4D 43 4C 01 04 F7` | Read the candidate version and diagnostics on this port. |
-| Bridge → host | `F0 7D 4D 43 4C 01 05 01 00 04 01 ss rr ff oo qq uu F7` | v1.0.4-rc.1, settled rate, last reason for leaving active Turbo, and four counters. |
+| Host → bridge | `F0 7D 4D 43 4C 01 04 F7` | Read the firmware version and diagnostics on this port. |
+| Bridge → host | `F0 7D 4D 43 4C 01 05 01 00 04 00 ss rr ff oo qq uu F7` | v1.0.4 stable, settled rate, last reason for leaving active Turbo, and four counters. |
 | Host → bridge | `F0 00 20 3C 04 00 03 ss F7` | Set the rate limit and initiate negotiation where applicable. |
 | Bridge → host | `F0 00 20 3C 04 00 02 ss F7` | The settled rate, after a query, reconnect or rate change. Turbo confirmation requires a status byte received from the peer at the final baud rate. A batch containing data bytes alone cannot confirm the link. |
 
@@ -25,9 +25,17 @@ Change speeds between transfers with one initiator per DIN pair. A simultaneous 
 
 For stock equipment or an unknown model, begin at 1× or use a conservative 4× cap during qualification. Raise the cap only after the peer is stable. For unidirectional connections, use 1×. Active Sensing used for Turbo is link-local. The bridge also consumes exact DIN TurboMIDI handshake frames and a host-side USB recovery command. These reserved frames are not a general-purpose tunnel.
 
-The diagnostic reason `rr` is 0 since boot until an active Turbo link has been left, 1 for a peer timeout, 2 for a UART fault and 3 for a requested rate change. Counters are observed framing/parity fault groups (`ff`), hardware overrun groups (`oo`), software receive-buffer exhaustion groups (`qq`) and established USB transport session resets (`uu`). Each saturates at 127 and resets on power-up. Several errors can coalesce before the main loop sees them. Reading diagnostics preserves the counters and waits for an input message boundary. The 16U2 image is shared with v1.0.2 and v1.0.3.
+The four version bytes are major, minor, patch and release-candidate number; `01 00 04 00` means stable v1.0.4, with zero in the final byte for a stable release. The diagnostic reason `rr` is 0 since boot until an active Turbo link has been left, 1 for a peer timeout, 2 for a UART fault and 3 for a requested rate change. Counters are observed framing/parity fault groups (`ff`), hardware overrun groups (`oo`), software receive-buffer exhaustion groups (`qq`) and established USB transport session resets (`uu`). Each saturates at 127 and resets on power-up. Several errors can coalesce before the main loop sees them. Reading diagnostics preserves the counters and waits for an input message boundary. The 16U2 image is shared with v1.0.2 and v1.0.3.
 
-Once a peer has supplied Active Sensing at Turbo, the ordinary watchdog uses fresh FE or advancing data in an open wire SysEx. This lets a long uninterrupted dump run while preventing isolated clocks, repeated statuses or orphan bytes from keeping a sensing peer at the old baud. A peer that has only confirmed with another MIDI status retains the earlier activity timeout until it sends FE. Peer loss abandons partial running status and an already-started outgoing dump on that port. A UART framing fault at 1× displays a warning until a complete message arrives or two seconds pass without another reported framing fault.
+Once a peer has supplied Active Sensing at Turbo, fresh clean DIN bytes refresh the receive watchdog at the UART, including FE, MIDI Clock, channel messages, system-common messages and SysEx. This matches the TM-1's permissive receive-activity policy. Stale bytes being drained from a queue do not refresh that wire timestamp. The UART records new activity even if its receive ring is full. A UART framing fault at 1× displays a warning until a complete message arrives or two seconds pass without another reported framing fault.
+
+### Link stability and peer loss
+
+Ordinary idle uses periodic Active Sensing to maintain the negotiated rate. If the instrument is powered off or the wire goes quiet, the bridge recovers at 1× and stays quiet. After the MD boots, use PAGE/SHIFT or an explicit host rate request to enable Turbo again. Reading either rate query does not change that state.
+
+A receive framing/parity fault is counted and the damaged incoming message is abandoned, but it does not immediately switch the UART baud. Outgoing payload waits for fresh clean wire activity while keepalives continue; clean incoming messages remain receivable. Fresh incoming traffic releases the output hold at the same rate. Without fresh evidence for 400 ms the port returns to 1×. This allowance follows the [original firmware's quantized receive-watchdog timing](TM1_REFERENCE.md) and tolerates a missed 150 ms sensing byte plus jitter; negotiation confirmation still uses its separate 300 ms deadline. Repeated faults do not restart the peer-loss deadline. Explicit transitions that must let the other end expire use a 450 ms quiet guard. Interrupted transfers still require content/checksum validation and application-level retry.
+
+Like the TM-1, this policy cannot distinguish every wrong-baud alias from real MIDI. A 1× sensing byte received at 2× can look like a valid MIDI Clock; continuously arriving valid-looking bytes may retain the old rate until there is a quiet gap or an explicit recovery request. A normal MD power-off supplies that gap. This is an intentional change from RC1's stricter FE/SysEx-only watchdog, made to match the TM-1's live-link behaviour rather than retain that heuristic.
 
 ### Machinedrum MIDI UPGRADE
 

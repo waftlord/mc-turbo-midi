@@ -25,7 +25,7 @@ def main():
     check_port(screen, 1, '1X', 'MAX 1X')
     bench.clear()
 
-    bench.run(390)
+    bench.run(490)
     bench.main.buttons = 0xff & ~(1 << 4)  # SAVE: P1's default 8x cap cycles to 1x.
     bench.run(36)
     bench.main.buttons = 0xff

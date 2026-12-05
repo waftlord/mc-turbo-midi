@@ -1,6 +1,6 @@
 # SysEx replay tests
 
-For the v1.0.4-rc.1 per-port recovery regressions, run `python3 -B tests/idle_reset_audit.py` on the candidate images. This suite checks independently clocked peer resets, OLED recovery, diagnostic replies, old MIDI message boundaries and full receive buffers. The accelerated timer test in the [recovery audit](../DIN_RECOVERY_AUDIT.md#run-the-recovery-regressions) covers rollover, repeated restarts, the silent loader and bounded recovery from a stuck TX-drain indication.
+For the v1.0.4 release pair, run `python3 -B tests/idle_reset_audit.py --images build`. Alongside the existing reset, OLED, partial-message and receive-buffer cases, `live-fault` checks one damaged sensing byte, clean incoming traffic, held outgoing payload and channel/system and clock-only data sustaining Turbo. `quiet-loss` checks that peer loss stays quiet until an explicit request; `tm1-query` checks that both original rate queries are read-only. The native suites cover 72-hour timer schedules, repeated losses, fault recovery and explicit re-enabling after a peer restart. The `wrong-baud` case now checks TM-1 parity: valid-looking aliases sustain the old rate during traffic, then a quiet gap restores normal operation.
 
 The paired AVR replay disassembles both firmware HEX files and runs their instructions with modeled USARTs, USB endpoints and Turbo peers. DIN OUT is read from the modeled transmit shift register. USB IN banks are recorded individually before decoding. See the [bench report](../BENCH_SYSEX.md) for physical DIN and host-driver checks.
 

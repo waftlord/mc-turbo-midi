@@ -58,6 +58,11 @@
     andi r19, 0x1c
     brne 2f
 .if \extended
+    /* Bit 0 records any clean wire byte, even when the raw ring is full.
+       FE below records 0xfe, so bit 1 independently arms Active Sensing. */
+    lds r19, \uart + UART_SENSE_SEEN
+    ori r19, 1
+    sts \uart + UART_SENSE_SEEN, r19
     /* Record proof at the wire, including when the raw ring is full.
        Realtime may interrupt SysEx without ending it. */
     sbrc r18, 7

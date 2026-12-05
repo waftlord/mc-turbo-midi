@@ -183,7 +183,7 @@ void Panel::begin() {
         showUsbUpdate();
     } else {
         drawText(10, 0, "MCL TURBO", 2);
-        drawText(37, 17, "1.0.4 RC1", 1);
+        drawText(49, 17, "1.0.4", 1);
         drawProgress(progressInterior / 3);
         nextByte_ = 0;
     }
