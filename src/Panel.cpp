@@ -14,12 +14,21 @@ constexpr uint8_t pageButton = _BV(5); // MCL Buttons.BUTTON2
 constexpr uint8_t shiftButton = _BV(6); // MCL Buttons.BUTTON3
 constexpr uint8_t saveButton = _BV(4);
 constexpr uint8_t loadButton = _BV(7);
+// The first shift byte also carries four active-low encoder switches.
+// Move those to the high nibble, keeping the Turbo command bits unchanged.
+constexpr uint8_t directionButton = _BV(4);
+constexpr uint8_t syncButton = _BV(5);
+constexpr uint8_t notesButton = _BV(6);
+constexpr uint8_t ccButton = _BV(7);
+constexpr uint8_t routeWarning = _BV(6);
 constexpr uint8_t oledSelect = _BV(PL7);
 constexpr uint8_t oledData = _BV(PL5);
 constexpr uint8_t oledReset = _BV(PD7);
 constexpr uint8_t turboLed[] = {_BV(PE5), _BV(PE4)};
 constexpr uint8_t activityMs = 100;
 constexpr uint16_t limitPreviewMs = 1500;
+constexpr uint16_t clearRoutesMs = 1000;
+constexpr uint16_t routeTimeoutMs = 8000;
 constexpr uint8_t debounceMs = 16;
 constexpr uint8_t splashMs = 200;
 constexpr uint8_t progressX = 28;
@@ -82,7 +91,7 @@ constexpr uint8_t glyphs[][5] PROGMEM = {
     {0x7F, 0x49, 0x49, 0x49, 0x41}, // E
     {0x7F, 0x09, 0x09, 0x09, 0x01}, // F
     {0x3E, 0x41, 0x49, 0x49, 0x7A}, // G
-    {}, // H
+    {0x7F, 0x08, 0x08, 0x08, 0x7F}, // H
     {0x00, 0x41, 0x7F, 0x41, 0x00}, // I
     {}, // J
     {0x7F, 0x08, 0x14, 0x22, 0x41}, // K
@@ -123,7 +132,8 @@ uint8_t pressedButtons() {
     return static_cast<uint8_t>((!(buttons & pageButton) ? 1 : 0) |
                                 (!(buttons & shiftButton) ? 2 : 0) |
                                 (!(buttons & saveButton) ? 4 : 0) |
-                                (!(buttons & loadButton) ? 8 : 0));
+                                (!(buttons & loadButton) ? 8 : 0) |
+                                (static_cast<uint8_t>(~buttons) << 4));
 }
 
 void spiByte(uint8_t data) {
@@ -183,7 +193,7 @@ void Panel::begin() {
         showUsbUpdate();
     } else {
         drawText(10, 0, "MCL TURBO", 2);
-        drawText(49, 17, "1.0.4", 1);
+        drawText(49, 17, "1.1.0", 1);
         drawProgress(progressInterior / 3);
         nextByte_ = 0;
     }
@@ -215,9 +225,16 @@ uint8_t Panel::takeTurboPresses(uint32_t now) {
     if (now - lastButtonPoll_ < 2) return 0;
     lastButtonPoll_ = now;
     const uint8_t down = pressedButtons();
+    // A held at boot has no debounced press edge. A deliberate hold consumes
+    // the tap so releasing after a clear never opens or changes the row.
+    if (directionPress_.active && (down & directionButton) &&
+        !directionPress_.visible(now, clearRoutesMs)) {
+        routeRequest_ = directionButton;
+        routeEdit_.active = false;
+    }
     if (down == stableDown_ && down == rawDown_) return 0;
     uint8_t pressed = 0;
-    for (uint8_t i = 0; i < 4; ++i) {
+    for (uint8_t i = 0; i < 8; ++i) {
         const uint8_t mask = 1 << i;
         if ((down ^ rawDown_) & mask) rawChangedAt_[i] = now;
         if (((down ^ stableDown_) & mask) && now - rawChangedAt_[i] >= debounceMs) {
@@ -226,7 +243,37 @@ uint8_t Panel::takeTurboPresses(uint32_t now) {
         }
     }
     rawDown_ = down;
-    return pressed;
+    if (pressed & directionButton) directionPress_.pulse(now);
+    if (directionPress_.active && !(stableDown_ & directionButton)) {
+        directionPress_.active = false;
+        if (routeEdit_.visible(now, routeTimeoutMs)) selectedRow_ ^= 1;
+        routeEdit_.pulse(now);
+    } else if ((pressed & (syncButton | notesButton | ccButton)) &&
+               !(stableDown_ & directionButton) && routeEdit_.visible(now, routeTimeoutMs)) {
+        routeRequest_ = pressed & (syncButton | notesButton | ccButton);
+        routeEdit_.pulse(now);
+    }
+    if (pressed & 0x0f) routeEdit_.active = false;
+    return pressed & 0x0f;
+}
+
+bool Panel::clearHeld() const { return routeRequest_ == directionButton; }
+
+uint8_t Panel::takeRouteRequest(uint8_t currentRoute) {
+    const uint8_t request = routeRequest_;
+    if (!request) return currentRoute;
+    routeRequest_ = 0;
+    if (request == directionButton) return 0;
+    // Each pair of bits represents the two source rows of a column.
+    const uint8_t row = 1 << selectedRow_;
+    if (request & syncButton) currentRoute = (currentRoute & ~3u) | (currentRoute & row ? 0 : row);
+    if (request & notesButton) currentRoute ^= row << 2;
+    if (request & ccButton) currentRoute ^= row << 4;
+    return currentRoute;
+}
+
+void Panel::setRouting(uint8_t route, bool warning) {
+    routing_ = route | (warning ? routeWarning : 0);
 }
 
 void Panel::Activity::pulse(uint32_t now) {
@@ -270,18 +317,24 @@ void Panel::service(uint32_t now, const Status *ports, bool usbReady) {
         }
         return;
     }
+    const bool editingRoutes = routeEdit_.visible(now, routeTimeoutMs);
+    const Screen nextScreen = editingRoutes ? Screen::Routes : Screen::Ports;
+    const uint8_t routeState = routing_ | (selectedRow_ << 7);
     const bool usbChanged = usbReady != usbDisplayed_;
     const uint16_t changes = (state[0] ^ displayed_[0]) | (state[1] ^ displayed_[1]);
-    if (firstPorts || usbChanged || (changes & ~(activityMask | limitMask))) {
-        drawPorts(ports, state, usbReady);
+    if (screen_ != nextScreen || routeState != displayedRouting_ || usbChanged ||
+        (changes & ~(activityMask | limitMask))) {
+        if (editingRoutes) drawRoutes(ports, usbReady);
+        else drawPorts(ports, state, usbReady);
+        displayedRouting_ = routeState;
         displayed_[0] = state[0];
         displayed_[1] = state[1];
         endByte_ = frameBytes;
-        screen_ = Screen::Ports;
+        screen_ = nextScreen;
         usbDisplayed_ = usbReady;
         nextByte_ = 0;
         fastFlush_ = true;
-    } else if (changes && nextByte_ == frameBytes) {
+    } else if (!editingRoutes && changes && nextByte_ == frameBytes) {
         // Update one cap label or activity indicator per tick so MIDI service
         // resumes between short SPI writes.
         for (uint8_t i = 0; i < 2; ++i) {
@@ -325,13 +378,52 @@ void Panel::drawProgress(uint8_t filled) {
     }
 }
 
+const char *Panel::detailLabel(const Status &port, bool usbReady) const {
+    switch (port.fault) {
+    case Fault::RxFull: return "RX FULL";
+    case Fault::Din: return "DIN ERR";
+    case Fault::TxFull: return "TX FULL";
+    case Fault::Usb: return "USB ERR";
+    case Fault::None: break;
+    }
+    if (port.negotiating) return "LINKING";
+    if (port.linkFailed) return "NO TURBO";
+    if (routing_ & routeWarning) return "THRU ERR";
+    if (!usbReady && !routing_) return "WAIT USB";
+    return nullptr;
+}
+
+void Panel::drawRoutes(const Status *ports, bool usbReady) {
+    memset(frame_, 0, sizeof(frame_));
+    drawText(4, 0, " DIR   SYNC NOTE  CC", 1);
+    for (uint8_t i = 0; i < 2; ++i) {
+        const uint8_t y = 8 + 8 * i;
+        drawText(4, y, i ? "2 TO 1" : "1 TO 2", 1);
+        uint8_t mask = 1 << i;
+        for (uint8_t x = 49; x <= 109; x += 30, mask <<= 2) {
+            const bool on = routing_ & mask;
+            drawText(on ? x + 3 : x, y, on ? "ON" : "OFF", 1);
+        }
+        const char *detail = detailLabel(ports[i], usbReady);
+        if (detail) {
+            drawText(64 * i + (65 - strlen(detail) * 6) / 2, 24, detail, 1);
+        } else {
+            const uint8_t x = i ? 94 : 4;
+            drawText(x, 24, i ? "P2" : "P1", 1);
+            drawText(x + 18, 24, speedLabel(ports[i].speed), 1);
+        }
+    }
+    uint8_t *row = frame_ + (1 + selectedRow_) * width;
+    for (uint8_t x = 0; x < width; ++x) row[x] ^= 0xff;
+}
+
 void Panel::drawPorts(const Status *ports, const uint16_t *state, bool usbReady) {
     memset(frame_, 0, sizeof(frame_));
     constexpr uint8_t portWidth = width / 2;
     frame_[portWidth - 1] = 0xff;
     frame_[width + portWidth - 1] = 0x7f;
     frame_[2 * width + portWidth - 1] = 0xfe;
-    if (usbReady) frame_[3 * width + portWidth - 1] = 0x7f;
+    if (usbReady || routing_) frame_[3 * width + portWidth - 1] = 0x7f;
     for (uint8_t i = 0; i < 2; ++i) {
         const uint8_t x = i * portWidth;
         const Status &port = ports[i];
@@ -342,17 +434,17 @@ void Panel::drawPorts(const Status *ports, const uint16_t *state, bool usbReady)
         drawText(x + 39, 8, "O", 1);
         drawIndicator(x + 50, 8, state[i] & 0x80);
         drawText(x + 4, 17, i ? "P2" : "P1", 1);
-        const char *label = nullptr;
-        switch (port.fault) {
-        case Fault::RxFull: label = "RX FULL"; break;
-        case Fault::Din: label = "DIN ERR"; break;
-        case Fault::TxFull: label = "TX FULL"; break;
-        case Fault::Usb: label = "USB ERR"; break;
-        case Fault::None: break;
+        const char *label = detailLabel(port, usbReady);
+        char summary[9] = "TO 2 ";
+        const uint8_t row = routing_ >> i;
+        if (!label && (row & 0x15)) {
+            if (i) summary[3] = '1';
+            uint8_t end = 5;
+            if (row & 1) summary[end++] = 'S';
+            if (row & 4) summary[end++] = 'N';
+            if (row & 16) summary[end++] = 'C';
+            label = summary;
         }
-        if (!label && !usbReady) label = "WAIT USB";
-        if (!label && port.negotiating) label = "LINKING";
-        if (!label && port.linkFailed) label = "NO TURBO";
         drawMode(x, port, (state[i] & limitMask) != 0, usbReady);
         if (label) {
             const uint8_t textWidth = strlen(label) * 6 - 1;

@@ -67,10 +67,12 @@
        Realtime may interrupt SysEx without ending it. */
     sbrc r18, 7
     rjmp .LwireStatus\@
-    /* Last data byte's status context. One snapshot per ms distinguishes
-       an advancing dump from stale F0 followed by clocks alone. */
+    /* Reuse the status context to skip system data on the channel tap. */
     lds r19, \uart + UART_WIRE_STATUS
-    sts \uart + UART_DATA_STATUS, r19
+    /* No SysEx data enters the independent channel-message parser. */
+    cpi r19, 0xf0
+    brsh .LwireDone\@
+    rjmp .Ltap\@
 .LwireDone\@:
 .endif
     lds r30, \uart
@@ -101,6 +103,13 @@
     rjmp .LmarkedWireLoss\@
     clr r30
     sts \uart + UART_WIRE_STATUS, r30
+    /* Stop both thru directions before further bytes can cross a gap.
+       A USB-only software ring overflow did not lose a byte on DIN. */
+    lds r31, thruLive
+    tst r31
+    breq .LmarkedWireLoss\@
+    sts thruLive, r30
+    sts thruLoss, r31
 .LmarkedWireLoss\@:
 .endif
     lds r18, \uart + 4
@@ -154,12 +163,68 @@
     cpi r18, 0xf8
     brsh .LwireRealtime\@
     sts \uart + UART_WIRE_STATUS, r18
+.Ltap\@:
+    lds r19, thruLive
+    andi r19, (0x14 << (\testPort - 1))
+    breq .LwireResume\@
+    lds r30, \uart + UART_TAP_HEAD
+    mov r19, r30
+    inc r19
+    andi r19, UART_TAP_MASK
+    lds r31, \uart + UART_TAP_TAIL
+    cp r19, r31
+    breq .LtapLoss\@
+    ldi r31, 0
+    subi r30, lo8(-(\uart + UART_TAP_BUFFER))
+    sbci r31, hi8(-(\uart + UART_TAP_BUFFER))
+    st Z, r18
+    sts \uart + UART_TAP_HEAD, r19
+    rjmp .LwireDone\@
+.LtapLoss\@:
+    ldi r19, 1
+    sts thruTapLoss + (\testPort - 1), r19
     rjmp .LwireDone\@
 .LwireRealtime\@:
     cpi r18, 0xfe
-    brne .LwireResume\@
+    brne .LcheckSync\@
     sts \uart + UART_SENSE_SEEN, r18
 .LwireResume\@:
+    rjmp .LwireDone\@
+.LcheckSync\@:
+    lds r19, thruLive
+    sbrs r19, (\testPort - 1)
+    rjmp .LwireDone\@
+    cpi r18, 0xf9
+    breq .LwireResume\@
+    cpi r18, 0xfd
+    brsh .LwireResume\@
+    /* F8, FA, FB, FC only. The two non-nesting UART handlers share
+       this FIFO because there is exactly one selected sync source. */
+    lds r30, syncHead
+    mov r19, r30
+    inc r19
+    andi r19, SYNC_MASK
+    lds r31, syncTail
+    cp r19, r31
+    brne .LpushSync\@
+    /* Saturation: signal a warning. Prefer a real Stop to the newest
+       queued byte, without reordering the preceding events. */
+    ldi r31, 1
+    sts syncOverflow, r31
+    cpi r18, 0xfc
+    brne .LwireResume\@
+    mov r19, r30
+    dec r30
+    andi r30, SYNC_MASK
+.LpushSync\@:
+    ldi r31, 0
+    subi r30, lo8(-(syncBytes))
+    sbci r31, hi8(-(syncBytes))
+    st Z, r18
+    sts syncHead, r19
+    lds r19, \otherReg + 1
+    ori r19, (1 << UDRIE0)
+    sts \otherReg + 1, r19
     rjmp .LwireDone\@
 .LserviceTest\testPort:
     /* One RX interrupt refills the double-buffered SPI transmitter.
@@ -245,10 +310,33 @@
 .endif
 .endm
 
-.macro uart_tx vector, uart, reg, check_idle=1
+.macro uart_tx vector, uart, reg, source=0
 .global \vector
 \vector:
     uart_save
+.if \source
+    lds r19, thruLive
+    sbrs r19, (\source - 1)
+    rjmp .LnormalTx\@
+    lds r30, syncTail
+    lds r19, syncHead
+    cp r19, r30
+    breq .LnormalTx\@
+    mov r19, r30
+    inc r19
+    andi r19, SYNC_MASK
+    sts syncTail, r19
+    ldi r31, 0
+    subi r30, lo8(-(syncBytes))
+    sbci r31, hi8(-(syncBytes))
+    ld r18, Z
+    sts \reg + 6, r18
+    ldi r18, (1 << TXC0)
+    sts \reg, r18
+    sts \uart + UART_TX_STARTED, r18
+    rjmp 2f
+.LnormalTx\@:
+.endif
     lds r30, \uart + 3
     lds r19, \uart + 2
     cp r19, r30
@@ -259,10 +347,26 @@
     subi r30, lo8(-(\uart + UART_TX_BUFFER))
     sbci r31, hi8(-(\uart + UART_TX_BUFFER))
     ld r18, Z
+.if \source
+    /* Suppress old host sync still resident in the transmit ring when
+       the follower was armed. Active Sensing always stays link-local. */
+    cpi r18, 0xf8
+    brlo .LwriteDin\@
+    cpi r18, 0xfd
+    brsh .LwriteDin\@
+    cpi r18, 0xf9
+    breq .LwriteDin\@
+    lds r31, thruLive
+    sbrc r31, (\source - 1)
+    rjmp .LsentDin\@
+.LwriteDin\@:
+.endif
     sts \reg + 6, r18
-.if \check_idle
+.if \source
     ldi r18, (1 << TXC0)
     sts \reg, r18
+    sts \uart + UART_TX_STARTED, r18
+.LsentDin\@:
 .endif
     sts \uart + 3, r19
     rjmp 2f
@@ -277,6 +381,6 @@
 uart_rx USART0_RX_vect, usbUart, _SFR_MEM_ADDR(UCSR0A)
 uart_tx USART0_UDRE_vect, usbUart, _SFR_MEM_ADDR(UCSR0A), 0
 uart_rx USART1_RX_vect, midiUart1, _SFR_MEM_ADDR(UCSR1A), DIN_1_RX, 1, 2, _SFR_MEM_ADDR(UCSR2A)
-uart_tx USART1_UDRE_vect, midiUart1, _SFR_MEM_ADDR(UCSR1A)
+uart_tx USART1_UDRE_vect, midiUart1, _SFR_MEM_ADDR(UCSR1A), 2
 uart_rx USART2_RX_vect, midiUart2, _SFR_MEM_ADDR(UCSR2A), DIN_2_RX, 2, 1, _SFR_MEM_ADDR(UCSR1A)
-uart_tx USART2_UDRE_vect, midiUart2, _SFR_MEM_ADDR(UCSR2A)
+uart_tx USART2_UDRE_vect, midiUart2, _SFR_MEM_ADDR(UCSR2A), 1

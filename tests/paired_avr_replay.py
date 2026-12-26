@@ -227,10 +227,13 @@ def model_classes(observe=None):
 
 
 class Bench:
-    def __init__(self, images, objdump, observe=None):
+    def __init__(self, images, objdump, observe=None, *, eeprom=None):
         usb_model, main_model = model_classes(observe)
         self.usb = usb_model(load_hex(images / 'megacommand-diy-dual-atmega16u2-dfu.hex', objdump, 'avr:35'))
         self.main = main_model(load_hex(images / 'megacommand-diy-dual-atmega2560-update.hex', objdump, 'avr:6'))
+        if eeprom is not None:
+            assert len(eeprom) == len(self.main.eeprom)
+            self.main.eeprom[:] = eeprom
         self.packetize, self.decode = packetize, midi_bytes
         self.usb.boot()
         self.usb.poll_every = CYCLES_PER_MS

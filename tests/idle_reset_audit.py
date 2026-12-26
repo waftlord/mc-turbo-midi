@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Verify idle/reset recovery on the paired v1.0.4 HEX images."""
+"""Verify idle/reset recovery on paired HEX images."""
 import argparse
 
 from paired_avr_replay import CYCLES_PER_MS, STATUS, assert_bytes, command, replay_args, speed_report, start_bench
 from panel_replay import capture_oled, check_port
+
+EXPECTED_VERSION = bytes.fromhex('01 01 00 00')
 
 
 def diagnostics(bench, port, rate, fallback):
@@ -12,7 +14,7 @@ def diagnostics(bench, port, rate, fallback):
     bench.send_host((port, bench.packetize(request)))
     bench.run(12)
     reply = bench.read_host(port)
-    prefix = bytes.fromhex('f0 7d 4d 43 4c 01 05 01 00 04 00') + bytes((rate, fallback))
+    prefix = bytes.fromhex('f0 7d 4d 43 4c 01 05') + EXPECTED_VERSION + bytes((rate, fallback))
     assert len(reply) == 18 and reply.startswith(prefix) and reply[-1] == 0xf7, reply.hex()
     assert not bench.read_host(3 - port) and not bench.output_din(port, remove_sense=True)
     bench.clear()
@@ -374,6 +376,7 @@ def legacy_query_is_read_only(bench):
 
 
 def main():
+    global EXPECTED_VERSION
     parser = argparse.ArgumentParser(description=__doc__)
     replay_args(parser)
     cases = {'normal': normal_idle_and_fault, 'quiet-warning': quiet_warning_expiry,
@@ -384,7 +387,17 @@ def main():
              'quiet-loss': quiet_loss_and_manual_restart, 'live-fault': live_fault_and_musical_activity,
              'tm1-query': legacy_query_is_read_only}
     parser.add_argument('--case', choices=cases)
+    versions = parser.add_mutually_exclusive_group()
+    versions.add_argument('--v104', action='store_true', help='expect the archived 1.0.4 diagnostic version')
+    versions.add_argument('--thru', action='store_true', help='expect the 1.1.0 RC1 diagnostic version')
+    versions.add_argument('--thru-rc2', action='store_true', help='expect the 1.1.0 RC2 diagnostic version')
     args = parser.parse_args()
+    if args.v104:
+        EXPECTED_VERSION = bytes.fromhex('01 00 04 00')
+    elif args.thru:
+        EXPECTED_VERSION = bytes.fromhex('01 01 00 01')
+    elif args.thru_rc2:
+        EXPECTED_VERSION = bytes.fromhex('01 01 00 02')
     for name, check in cases.items():
         if args.case is None or args.case == name:
             bench, _ = start_bench(parser, args)

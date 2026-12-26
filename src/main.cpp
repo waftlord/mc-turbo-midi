@@ -1,3 +1,4 @@
+#include <avr/eeprom.h>
 #include <avr/interrupt.h>
 #include <avr/wdt.h>
 #include <util/atomic.h>
@@ -8,12 +9,18 @@
 #include "MidiPacketizer.h"
 #include "MidiStream.h"
 #include "Panel.h"
+#include "Thru.h"
+#include "ThruSettings.h"
 #include "TurboLink.h"
 #include "TurboTestSerial.h"
 
 extern "C" {
 FastUart usbUart, midiUart1, midiUart2;
 volatile uint8_t fastTestUart;
+// Bits 0/1 select the sync source, 2/3 notes, 4/5 CC. IRQ handlers only
+// see the enabled subset after both DIN links have settled.
+volatile uint8_t thruLive, thruLoss, thruTapLoss[2], syncOverflow;
+volatile uint8_t syncHead, syncTail, syncBytes[SYNC_MASK + 1];
 }
 static_assert(offsetof(FastUart, rx) == 5 && offsetof(FastUart, tx) == UART_TX_BUFFER &&
               offsetof(FastUart, rxEpoch) == UART_RX_EPOCH && offsetof(FastUart, tailEpoch) == UART_TAIL_EPOCH &&
@@ -23,7 +30,11 @@ static_assert(offsetof(FastUart, rx) == 5 && offsetof(FastUart, tx) == UART_TX_B
               offsetof(FastUart, lastRxLoss) == UART_LAST_RX_LOSS &&
               offsetof(FastUart, wireStatus) == UART_WIRE_STATUS &&
               offsetof(FastUart, dataStatus) == UART_DATA_STATUS &&
-              offsetof(FastUart, senseSeen) == UART_SENSE_SEEN,
+              offsetof(FastUart, senseSeen) == UART_SENSE_SEEN &&
+              offsetof(FastUart, txStarted) == UART_TX_STARTED &&
+              offsetof(FastUart, tapHead) == UART_TAP_HEAD &&
+              offsetof(FastUart, tapTail) == UART_TAP_TAIL &&
+              offsetof(FastUart, tap) == UART_TAP_BUFFER,
               "Keep the assembly queue layout in sync");
 
 namespace {
@@ -64,6 +75,29 @@ uint8_t nextPort = 0;
 uint32_t lastDeviceGrant = 0;
 uint32_t lastData = 0;
 uint32_t lastHeartbeat = 0;
+
+uint8_t routing = 0;
+ThruSettings thruSettings;
+uint8_t *settingAddress(uint8_t offset) {
+    return reinterpret_cast<uint8_t *>(E2END + 1u - ThruSettings::size + offset);
+}
+
+ThruRoute routes[2]; // indexed by source, always sent to the other DIN
+bool thruReady = false;
+bool thruService = false; // keep servicing releases after all routes are disabled
+bool thruWarning = false;
+
+bool syncByte(uint8_t byte) {
+    return byte == 0xf8 || (byte >= 0xfa && byte <= 0xfc);
+}
+
+void suspendThru() {
+    thruLive = 0; // 8-bit store stops the non-nesting IRQ producer and consumer
+    syncTail = syncHead;
+    if (!thruReady) return;
+    thruReady = false;
+    for (auto &route : routes) route.reset();
+}
 
 // Diagnostic counters fit directly in a MIDI data byte and saturate.
 void countFault(uint8_t &counter) { if (counter < 127) ++counter; }
@@ -305,6 +339,7 @@ struct Port {
     }
 
     void setSpeed(uint8_t code) {
+        if (thruReady) suspendThru();
         dinFilter.clear();
         if (code == TurboLink::normalSpeed && turbo.speed() != TurboLink::normalSpeed) {
             // A peer reset invalidates both running statuses. Preserve already
@@ -337,16 +372,16 @@ struct Port {
                 else DDRH &= ~_BV(PH2);
             }
         }
-        pendingTx = false;
+        uart.txStarted = 0;
     }
 
     bool idle() const {
         if (fastTest()) return uart.txHead == uart.txTail && !uart.testTxDrain;
-        return !pendingTx || (uart.txHead == uart.txTail && (reg[0] & _BV(TXC0)));
+        if ((thruLive & syncSource) && syncHead != syncTail) return false;
+        return uart.txHead == uart.txTail && (!uart.txStarted || (reg[0] & _BV(TXC0)));
     }
 
     void write(const uint8_t *data, uint8_t length, uint32_t now) {
-        pendingTx = true;
         if (fastTest()) {
             uint8_t head = uart.txHead;
             TurboTestSerial::encode(data, length, [this, &head](uint8_t samples) {
@@ -397,6 +432,10 @@ struct Port {
     __attribute__((noinline)) void receiveUsb(const uint8_t *event, uint8_t length, uint32_t now) {
         const uint8_t cin = event[0] & 15;
         const uint8_t first = event[1];
+        if ((routing & syncSource) && syncByte(first)) {
+            credit += length;
+            return;
+        }
         if (first < 0xf8) {
             if ((first == 0xf7 && !hostSysEx) ||
                 (first < 0x80 && (cin == 15 ? awaitHostStatus : !hostSysEx))) {
@@ -602,6 +641,7 @@ struct Port {
                 inputLoss = true;
                 recoverInput();
                 turbo.receive(frame, size, now);
+                if (thruReady && turbo.busy()) suspendThru();
                 payloadPaused = turbo.pausePayload();
             });
         }
@@ -646,7 +686,7 @@ struct Port {
                 awaitDinTxStatus = false;
                 return;
             }
-            if (byte >= 0xf8) {
+            if (byte >= 0xf8 && !((routing & syncSource) && syncByte(byte))) {
                 if (!uart.writable()) return;
                 write(&byte, 1, now);
             } else if (byte == 0xf7 && sysexEnds) {
@@ -655,6 +695,44 @@ struct Port {
             toDin.pop();
             ++credit;
         }
+    }
+
+    // Channel thru uses complete explicit messages. The host may still
+    // have an implicit running status, even across multiple USB packets.
+    __attribute__((noinline)) bool serviceVoice(uint32_t now) {
+        ThruRoute &source = routes[number ^ 1];
+        if (!source.pending()) {
+            stalled = false;
+            return false;
+        }
+        // A truncated raw USB channel message should not hold a release
+        // forever. A real open SysEx still has to reach a legal boundary.
+        if (!outgoing.complete() && !outgoing.sysex() && toDin.empty() && idle() &&
+            now - lastHostAt >= controlIdleTimeout) {
+            outgoing = MidiBoundary{};
+            awaitHostStatus = true;
+        }
+        if (outgoing.complete() && !closeDin && !thruLoss && uart.writable() >= 243) {
+            uint8_t event[3];
+            // Leave room for host events and allow an EOX to drain without
+            // waiting for further host credits. Local writes earn no credits.
+            for (uint8_t budget = toDin.empty() ? 4 : 2; budget && source.pop(event); --budget) {
+                write(event, sizeof(event), now);
+                restoreHost = outgoing.runningStatus() != event[0];
+            }
+            stalled = false;
+            return true;
+        } else if (!stalled) {
+            stalled = true;
+            stalledSince = now;
+        } else if (now - stalledSince >= 24) {
+            // A long SysEx or a missing USB continuation cannot be interrupted
+            // by channel data. Retire stale attacks, keep owed note releases.
+            source.reset();
+            thruWarning = true;
+            stalledSince = now;
+        }
+        return false;
     }
 
     __attribute__((noinline)) void serviceDin(uint32_t now, bool newMillisecond) {
@@ -710,6 +788,7 @@ struct Port {
             if (!turbo.busy() || (turbo.recovering() && !fastTest())) fastTestOwner = noLimit;
         }
         if (turbo.pausePayload() && parser.sysex()) inputLoss = true;
+        const bool served = thruReady && !waitingForControl && turbo.allowsThru() && serviceVoice(now);
         if (turbo.pauseOutput() || !linkReady || resetPending) return;
         if (awaitDinTxStatus) {
             if (!waitingForControl) discardOrphanOutput(now);
@@ -717,13 +796,42 @@ struct Port {
         }
         uint8_t count = 0;
         uint8_t head = uart.txHead;
-        const uint8_t capacity = uart.writable();
+        uint8_t capacity = uart.writable();
+        const bool yieldAtBoundary = thruReady && !served && routes[number ^ 1].pending();
+        if (((routing & voiceSource) || served) && !outgoing.sysex()) {
+            // Bound the amount of host music queued ahead of a live note.
+            const uint8_t used = 255 - capacity;
+            // Give the host at least one full event after a local batch.
+            // With a continuous host stream, let the UART drain to the
+            // local threshold before starting another host message.
+            capacity = served ? 4 : (used < 18 ? 18 - used : 0);
+        }
+        uint8_t inserted = 0;
         // A run of SysEx data cannot change the MIDI boundary. Leave
         // realtime bytes and the terminator for the ordinary path.
         if (outgoing.sysex()) count = toDin.copySysExData(uart, head, capacity);
         while (count < capacity && !toDin.empty()) {
-            if (waitingForControl && outgoing.complete()) break;
+            if ((waitingForControl || yieldAtBoundary) && outgoing.complete()) break;
             const uint8_t byte = toDin.front();
+            if ((routing & syncSource) && syncByte(byte)) {
+                toDin.pop();
+                ++credit;
+                continue;
+            }
+            if (restoreHost && byte < 0xf8) {
+                if (byte < 0x80) {
+                    if (!outgoing.runningStatus()) {
+                        toDin.pop();
+                        ++credit;
+                        continue;
+                    }
+                    if (count + 1 >= capacity) break;
+                    uart.tx[head++] = outgoing.runningStatus();
+                    ++inserted;
+                    ++count;
+                }
+                restoreHost = false;
+            }
             // Only prefill a dump that the host is still sending. A channel
             // status can end an interrupted SysEx without an explicit EOX.
             if (byte == 0xf0 && hostSysEx && !sysexEnds && now - lastHostAt < 150) {
@@ -742,11 +850,10 @@ struct Port {
             if (!outgoing.sysex() || byte >= 0x80) outgoing.accept(byte);
         }
         if (count) {
-            pendingTx = true;
             uart.txHead = head;
             ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { reg[1] |= _BV(UDRIE0); }
             panel.midiOut(number, now);
-            credit += count;
+            credit += count - inserted;
         }
     }
 
@@ -769,12 +876,26 @@ struct Port {
             report = false;
         } else {
             if (toHost.free() < 24) return;
-            const uint8_t response[] = {0xf0, 0x7d, 0x4d, 0x43, 0x4c, 1, 5, 1, 0, 4, 0,
+            const uint8_t response[] = {0xf0, 0x7d, 0x4d, 0x43, 0x4c, 1, 5, 1, 1, 0, 0,
                 turbo.speed(), static_cast<uint8_t>(turbo.lastFallback()),
                 dinErrorCount, overrunCount, rxFullCount, usbResetCount, 0xf7};
             writeReport(response);
             diagnosticsRequested = false;
         }
+    }
+
+    // Only a deliberate one-second clear may break a silent, open host
+    // dump to make room for owed releases. Never interrupt an active
+    // sender, an upgrade receiver, or a port with nothing to release.
+    void clearAbandonedDump(uint32_t now) {
+        if (!routes[number ^ 1].pending() || !outgoing.sysex() || !hostSysEx ||
+            !turbo.allowsThru() || !idle() || !toDin.empty() || usbFilter.pending() ||
+            now - lastHostAt < controlIdleTimeout) return;
+        closeDin = true;
+        outgoing = MidiBoundary{};
+        hostSysEx = false;
+        awaitHostStatus = true;
+        restoreHost = false;
     }
 
     void resetTransport() {
@@ -786,6 +907,7 @@ struct Port {
         usbFilter.clear();
         dinFilter.clear();
         outgoing = MidiBoundary{};
+        restoreHost = false;
         parser.reset();
         credit = 0;
         awaitStatus = true;
@@ -804,6 +926,8 @@ struct Port {
     FastUart &uart;
     volatile uint8_t *reg;
     uint8_t number;
+    const uint8_t syncSource = 2 >> number;
+    const uint8_t voiceSource = number ? 0x14 : 0x28;
     TurboTestSerial::Decoder testDecoder;
     ControlFilter dinFilter{MidiSide::Din}, usbFilter{MidiSide::Usb};
     MidiBoundary outgoing;
@@ -820,7 +944,8 @@ struct Port {
     bool report = false;
     bool diagnosticsRequested = false;
     uint8_t dinErrorCount = 0, overrunCount = 0, rxFullCount = 0, usbResetCount = 0;
-    bool pendingTx = false;
+    uint32_t stalledSince = 0;
+    bool stalled = false, restoreHost = false;
     bool closeDin = false;
     Panel::Fault fault = Panel::Fault::None;
     bool inputLoss = false;
@@ -850,6 +975,81 @@ template <uint8_t Index> bool dinIdle() { return ports[Index].idle(); }
 template <uint8_t Index> void setDinSpeed(uint8_t speed) { ports[Index].setSpeed(speed); }
 template <uint8_t Index> void notifySpeed(uint8_t) { ports[Index].report = true; }
 template <uint8_t Index> bool canTestDin() { return ports[Index].canUseFastTest(); }
+
+// Consume the dedicated DIN taps even when USB is absent or stalled. Their
+// indices are single-byte, one writer each. The ordinary USB parser still
+// receives the original bytes, with no second thru pass when USB catches up.
+void drainTap(Port &source) {
+    FastUart &uart = source.uart;
+    const uint8_t index = source.number;
+    ThruRoute &route = routes[index];
+    if (thruTapLoss[index]) {
+        ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+            uart.tapTail = uart.tapHead;
+            thruTapLoss[index] = 0;
+        }
+        route.reset();
+        thruWarning = true;
+        return;
+    }
+    uint8_t tail = uart.tapTail;
+    const uint8_t stop = uart.tapHead;
+    if (tail == stop) return;
+    for (uint8_t n = 32; n && tail != stop; --n) {
+        route.accept(uart.tap[tail]);
+        tail = (tail + 1) & UART_TAP_MASK;
+    }
+    uart.tapTail = tail;
+}
+
+__attribute__((noinline)) void updateThru() {
+    if (thruLoss) {
+        suspendThru();
+        thruLoss = 0;
+        thruWarning = true;
+        return;
+    }
+    for (const auto &port : ports) {
+        if (port.button || port.requestedLimit != noLimit || !port.turbo.allowsThru()) {
+            suspendThru();
+            return;
+        }
+    }
+    if (!thruReady) {
+        for (auto &port : ports) port.uart.tapTail = port.uart.tapHead;
+        thruReady = true;
+        thruLive = routing;
+    }
+    if (routing & 0x14) drainTap(ports[0]);
+    if (routing & 0x28) drainTap(ports[1]);
+    if (!routing && !routes[0].pending() && !routes[1].pending()) thruService = thruReady = false;
+}
+
+void selectRoutes(uint8_t next) {
+    // Discard only old-direction sync. Editing a channel route must not
+    // drop a clock, and switching sync must not release unrelated notes.
+    if ((routing ^ next) & 3) {
+        ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { thruLive &= ~3; }
+        syncTail = syncHead;
+    }
+    for (auto &port : ports) {
+        const uint8_t i = port.number;
+        routes[i].configure(next & (4 << i), next & (16 << i));
+        if (!(next & (0x14 << i))) {
+            ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { thruLive &= ~(0x14 << i); }
+            port.uart.tapTail = port.uart.tapHead;
+            thruTapLoss[i] = 0;
+        }
+        routes[i].clearWarning();
+    }
+    routing = next;
+    thruService = true;
+    thruWarning = false;
+    syncOverflow = 0;
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+        if (thruReady && !thruLoss) thruLive = next;
+    }
+}
 
 __attribute__((noinline)) void serviceUsbIn(uint32_t now) {
     uint8_t error;
@@ -1051,6 +1251,15 @@ int main() {
     midiUart2.extendedRx = reinterpret_cast<uint8_t *>(DIN_2_RX);
     configureUart(usbUart, &UCSR0A, 0);
     for (Port &port : ports) port.setSpeed(TurboLink::normalSpeed);
+    if (!panel.recoveryHeld()) {
+        const uint8_t restored = thruSettings.load([](uint8_t offset) {
+            return eeprom_read_byte(settingAddress(offset));
+        });
+        if (restored) {
+            selectRoutes(restored);
+            updateThru();
+        }
+    }
     TCCR1A = 0;
     TCCR1B = _BV(WGM12) | _BV(CS11) | _BV(CS10);
     OCR1A = F_CPU / 64 / 1000 - 1;
@@ -1066,6 +1275,7 @@ int main() {
         const uint32_t now = nowMs();
         if (panel.recoveryHeld() || usbUpdate) {
             if (!recoveryStarted) {
+                suspendThru();
                 receiver.phase = 0;
                 recoveryStarted = true;
             }
@@ -1087,6 +1297,8 @@ int main() {
         // changing the UART from its ordinary 1 Mbps rate.
         if (!probingCdc || UBRR0L == 0) serviceUsbIn(now);
         const bool newMillisecond = now != nextPanel;
+        if (usbUpdate) continue;
+        if (thruService) updateThru();
         for (Port &port : ports) port.serviceDin(now, newMillisecond);
         for (Port &port : ports) port.readDin(now);
         if (!probingCdc) serviceUsbOut(now);
@@ -1094,6 +1306,19 @@ int main() {
         if (newMillisecond) {
             nextPanel = now;
             const uint8_t pressed = panel.takeTurboPresses(now);
+            const bool clear = panel.clearHeld();
+            const uint8_t next = panel.takeRouteRequest(routing);
+            if (next != routing) selectRoutes(next);
+            if (clear && thruReady) {
+                for (auto &port : ports) port.clearAbandonedDump(now);
+            }
+            if (thruSettings.pending(routing) && !fastTestUart && eeprom_is_ready()) {
+                thruSettings.service(routing, [](uint8_t offset, uint8_t value) {
+                    eeprom_update_byte(settingAddress(offset), value);
+                });
+            }
+            panel.setRouting(routing, thruWarning || syncOverflow ||
+                             routes[0].warning() || routes[1].warning());
             Panel::Status status[2];
             for (Port &port : ports) {
                 if (pressed & (1 << port.number)) {

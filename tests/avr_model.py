@@ -498,6 +498,9 @@ class UsbAvr(Avr):
 
 
 class MainAvr(Avr):
+    EECR, EEDR, EEARL, EEARH = 0x3f, 0x40, 0x41, 0x42
+    EERE, EEPE, EEMPE = 1, 2, 4
+
     def __init__(self, image, page):
         super().__init__(image, 0x2200, 3)
         self.buttons = 0xDF if page else 0xFF
@@ -505,8 +508,50 @@ class MainAvr(Avr):
         self.oled_commands = bytearray()
         self.oled_data = bytearray()
         self.next_timer = 16000
+        self._eeprom = bytearray([0xff]) * 4096
+        self.eeprom_writes = 0
+        self._eeprom_armed_until = 0
+        self._eeprom_pending = None
+
+    def _eeprom_busy(self):
+        # Complete a timed write when observed, including a snapshot for a
+        # simulated reboot. Avoid a new check on every AVR instruction.
+        if self._eeprom_pending is not None:
+            done, address, value = self._eeprom_pending
+            if self.cycles < done:
+                return True
+            self._eeprom[address] = value
+            self._eeprom_pending = None
+        return False
+
+    @property
+    def eeprom(self):
+        self._eeprom_busy()
+        return self._eeprom
+
+    def _eeprom_control(self, value):
+        if self._eeprom_busy():
+            return
+        index = (self.mem[self.EEARH] << 8) | self.mem[self.EEARL]
+        if value & self.EERE:
+            self.mem[self.EEDR] = self._eeprom[index]
+            self.cycles += 4
+        if value & self.EEPE and self.cycles < self._eeprom_armed_until:
+            # avr-libc uses the atomic erase-and-write mode, 3.4 ms at 16 MHz.
+            assert not value & 0x30, 'unsupported EEPROM programming mode'
+            self._eeprom_pending = (self.cycles + 54_400, index, self.mem[self.EEDR])
+            self.eeprom_writes += 1
+            self.cycles += 2
+            self._eeprom_armed_until = 0
+        else:
+            self._eeprom_armed_until = self.cycles + 4 if value & self.EEMPE else 0
+        self.mem[self.EECR] = value & 0x38
 
     def read(self, address):
+        if address == self.EECR:
+            busy = self.EEPE if self._eeprom_busy() else 0
+            armed = self.EEMPE if self.cycles < self._eeprom_armed_until else 0
+            return self.mem[address] | busy | armed
         if address == 0x109:
             return (self.buttons >> (7 - self.button_shift)) & 1 if self.button_shift < 8 else 1
         if address == 0x4D:
@@ -514,6 +559,10 @@ class MainAvr(Avr):
         return super().read(address)
 
     def write(self, address, value):
+        if address == self.EECR:
+            return self._eeprom_control(value)
+        if address == self.EEARH:
+            value &= 0x0f
         if address == 0x10B:
             if not value & 2:
                 self.button_shift = 0

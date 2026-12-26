@@ -10,6 +10,12 @@
 #define UART_WIRE_STATUS 527
 #define UART_DATA_STATUS 528
 #define UART_SENSE_SEEN 529
+#define UART_TX_STARTED 530
+#define UART_TAP_HEAD 531
+#define UART_TAP_TAIL 532
+#define UART_TAP_BUFFER 533
+#define UART_TAP_MASK 127
+#define SYNC_MASK 7
 
 // The receive rings start on page boundaries and use the rest of SRAM bank 0.
 #define DIN_1_RX 0xa200

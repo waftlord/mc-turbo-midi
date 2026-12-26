@@ -35,6 +35,10 @@ class TurboLink {
   bool busy() const;
   bool pausePayload() const { return busy() && state_ != State::WaitNegotiation; }
   bool pauseOutput() const { return awaitingCleanPeer_ || pausePayload(); }
+  // The silent upgrade receiver must never receive musical thru traffic.
+  bool allowsThru() const {
+    return state_ == State::Normal || (state_ == State::Active && !awaitingCleanPeer_ && !upgradeReceiver_);
+  }
   bool recovering() const { return state_ == State::Recovering; }
   bool failed() const { return failed_; }
   Fallback lastFallback() const { return lastFallback_; }

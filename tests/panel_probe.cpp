@@ -119,5 +119,25 @@ int main() {
     settle(749, true);  // 1500 ms since the edit, across wrap.
     GPIOR0 = 28;
 #endif
+#ifdef PANEL_HAS_ROUTING
+    // Step the real panel scan with the modeled shift register. The harness
+    // supplies elapsed ms in OCR3A, the previous route in GPIOR1 and flags
+    // in GPIOR2. Return the new route and Turbo buttons before advancing.
+    uint32_t now = UINT32_MAX - 4000;
+    for (;;) {
+        now += OCR3A;
+        const uint8_t flags = GPIOR2;
+        GPIOR2 = panel.takeTurboPresses(now);
+        GPIOR1 = panel.takeRouteRequest(GPIOR1);
+        panel.setRouting(GPIOR1, flags & 1);
+        ports[0].fault = flags & 2 ? Panel::Fault::Din : Panel::Fault::None;
+        ports[1].negotiating = flags & 4;
+        if (!(flags & 0x80)) {
+            panel.service(now, ports, !(flags & 8));
+            for (uint8_t chunk = 0; chunk < 32; ++chunk) panel.flushPriorityChunk();
+        }
+        ++GPIOR0;
+    }
+#endif
     for (;;) {}
 }

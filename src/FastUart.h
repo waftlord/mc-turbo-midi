@@ -16,6 +16,8 @@ struct FastUart {
     volatile uint8_t testIdle, testTxDrain;
     volatile uint16_t firstRxLoss, lastRxLoss;
     volatile uint8_t wireStatus, dataStatus, senseSeen;
+    volatile uint8_t txStarted, tapHead, tapTail;
+    uint8_t tap[UART_TAP_MASK + 1];
 
     bool read(uint8_t &byte) {
         if (rxTail == rxHead) return false;

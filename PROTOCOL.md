@@ -6,6 +6,36 @@ Each MIDI pair on the host corresponds to one physical DIN IN/OUT pair. Select t
 
 The bridge passes channel voice, system common, realtime, and manufacturer SysEx through the selected port. It does not interpret Elektron kits, patterns, songs, or extension data. The bridge reserves the specific control frames below and manages Turbo keepalive on DIN. Realtime messages can occur during SysEx and should be handled separately by a byte-stream parser. Each DIN port starts at standard MIDI speed, 31.25 kbaud. A peer that implements compatible Elektron TurboMIDI can negotiate a faster common wire rate over a paired IN and OUT connection. Stock firmware and custom firmware use the same byte path. A particular firmware's Turbo rate and SysEx behavior must be confirmed on that build.
 
+## Local DIN Thru
+
+Since v1.1.0 the ATmega2560 can also copy selected DIN input messages directly to the opposite DIN output. Thru works without a USB host. Each USB input still receives its own DIN traffic. The two DIN links negotiate independently up to 8×. Their rates can differ.
+
+Tap encoder **A** to open Thru, then tap it again to switch between **1 TO 2** and **2 TO 1**. The first number is the source. The highlighted row determines which direction the other pushes edit.
+
+| Push | Column | Messages sent to the opposite DIN |
+| --- | --- | --- |
+| **B** | SYNC | Clock `F8`, Start `FA`, Continue `FB` and Stop `FC` together. Selecting one source disables the other. Tap the active source again for off. |
+| **C** | NOTE | Note On `9n`, including velocity zero, and Note Off `8n`. |
+| **D** | CC | Control Change `Bn`, controller numbers 0–119. |
+
+NOTE and CC are independent in each direction. Channels and values pass unchanged. Other messages, including Song Position Pointer, channel-mode CCs, program changes, SysEx, Turbo negotiation and Active Sensing, stay off the cross-port route. Sync follows incoming messages and does not generate missing ticks, align song positions or start playback on selection.
+
+**Only one clock source should drive the follower.** Local SYNC suppresses USB Clock, Start, Continue and Stop to that output. Turn SYNC off for DAW control. Disable external MIDI echo and avoid sharing the same channel and key between host and routed notes. The bridge leaves instrument settings unchanged. [Two-machine verification](TEST_FIRMWARE.md#check-local-thru)
+
+### Saved settings and reset
+
+Both rows save automatically in the last 64 bytes of ATmega2560 EEPROM. Allow about 100 ms after the final edit and let Turbo negotiation finish before removing power. A power cut during a write can restore the preceding complete configuration. A normal boot loads the newest valid record or starts with both rows off. Rates restart at 1×. No notes, pedal state or transport events replay. Holding PAGE at startup enters USB UPDATE with routes inactive and saved settings intact.
+
+Hold **A** for one second from either screen to turn both rows off, save OFF and schedule releases for tracked keys and pedals. This sends no transport Stop. CC64, CC66 and CC69 at values of 64 or above count as held pedals. Cleanup can send zero for those controllers, so check custom mappings.
+
+### Congestion and interrupted dumps
+
+Sync has priority and can interrupt a SysEx message. Notes and CC wait for a complete message boundary. The bridge restores running status when needed. If a local queue stalls for 24 ms the bridge drops stale events and schedules releases. **THRU ERR** indicates a routing interruption or overload. A fast source can overrun a slow destination, even for clock ticks. Reduce traffic and check both instruments. Thru pauses during Turbo negotiation, recovery and a recognized silent upgrade session.
+
+A USB reset leaves the route selections in place. An unfinished host SysEx on a DIN output can still delay local releases until the dump ends or USB recovers. **To abandon a stalled dump**, stop playback and cancel the sender. Wait at least 750 ms after its last payload, then hold **A** for one second. For each settled output with pending releases, an open host dump, empty transmit queue, no pending control prefix and idle transmitter, the bridge sends one `F7` before releasing pedals and notes. It discards late continuations until a new status arrives.
+
+The check runs once per hold. If the sender was still active, release A, wait for silence and hold again, even if both rows already show OFF. A genuinely paused dump can be cut short. Restart interrupted transfers from the beginning and verify their contents. Clear routes before an OS upgrade and avoid the hold during the upgrade.
+
 ## Per-port control
 
 Send these messages on the USB MIDI destination paired with the DIN port being controlled. Replies come back on that port's USB MIDI source. Ordinary MIDI applications can use the negotiated port without issuing any of these commands.
@@ -15,7 +45,7 @@ Send these messages on the USB MIDI destination paired with the DIN port being c
 | Host → bridge | `F0 00 20 3C 04 00 01 F7` | TM-1-compatible read-only rate query. It never starts negotiation. Use the set-rate command or the panel to enable Turbo. |
 | Host → bridge | `F0 7D 4D 43 4C 01 01 F7` | Read the settled DIN rate without starting Turbo. |
 | Host → bridge | `F0 7D 4D 43 4C 01 04 F7` | Read the firmware version and diagnostics on this port. |
-| Bridge → host | `F0 7D 4D 43 4C 01 05 01 00 04 00 ss rr ff oo qq uu F7` | v1.0.4 stable, settled rate, last reason for leaving active Turbo, and four counters. |
+| Bridge → host | `F0 7D 4D 43 4C 01 05 01 01 00 00 ss rr ff oo qq uu F7` | v1.1.0 stable, settled rate, last reason for leaving active Turbo, and four counters. |
 | Host → bridge | `F0 00 20 3C 04 00 03 ss F7` | Set the rate limit and initiate negotiation where applicable. |
 | Bridge → host | `F0 00 20 3C 04 00 02 ss F7` | The settled rate, after a query, reconnect or rate change. Turbo confirmation requires a status byte received from the peer at the final baud rate. A batch containing data bytes alone cannot confirm the link. |
 
@@ -25,7 +55,9 @@ Change speeds between transfers with one initiator per DIN pair. A simultaneous 
 
 For stock equipment or an unknown model, begin at 1× or use a conservative 4× cap during qualification. Raise the cap only after the peer is stable. For unidirectional connections, use 1×. Active Sensing used for Turbo is link-local. The bridge also consumes exact DIN TurboMIDI handshake frames and a host-side USB recovery command. These reserved frames are not a general-purpose tunnel.
 
-The four version bytes are major, minor, patch and release-candidate number; `01 00 04 00` means stable v1.0.4, with zero in the final byte for a stable release. The diagnostic reason `rr` is 0 since boot until an active Turbo link has been left, 1 for a peer timeout, 2 for a UART fault and 3 for a requested rate change. Counters are observed framing/parity fault groups (`ff`), hardware overrun groups (`oo`), software receive-buffer exhaustion groups (`qq`) and established USB transport session resets (`uu`). Each saturates at 127 and resets on power-up. Several errors can coalesce before the main loop sees them. Reading diagnostics preserves the counters and waits for an input message boundary. The 16U2 image is shared with v1.0.2 and v1.0.3.
+The version bytes encode major, minor, patch and release-candidate number. Stable v1.1.0 reports `01 01 00 00`. The last byte is zero on stable releases. The ATmega16U2 USB image is unchanged from v1.0.2 through v1.0.4. The diagnostics identify the ATmega2560 application. Thru settings and warnings appear on the panel only.
+
+The diagnostic reason `rr` is 0 until an active Turbo link has been left, 1 for a peer timeout, 2 for a UART fault and 3 for a requested rate change. Counters are observed framing/parity fault groups (`ff`), hardware overrun groups (`oo`), software receive-buffer exhaustion groups (`qq`) and established USB transport session resets (`uu`). Each saturates at 127 and resets on power-up. Several errors can coalesce before the main loop sees them. Reading diagnostics preserves the counters and waits for an input message boundary.
 
 Once a peer has supplied Active Sensing at Turbo, fresh clean DIN bytes refresh the receive watchdog at the UART, including FE, MIDI Clock, channel messages, system-common messages and SysEx. This matches the TM-1's permissive receive-activity policy. Stale bytes being drained from a queue do not refresh that wire timestamp. The UART records new activity even if its receive ring is full. A UART framing fault at 1× displays a warning until a complete message arrives or two seconds pass without another reported framing fault.
 
@@ -33,9 +65,9 @@ Once a peer has supplied Active Sensing at Turbo, fresh clean DIN bytes refresh 
 
 Ordinary idle uses periodic Active Sensing to maintain the negotiated rate. If the instrument is powered off or the wire goes quiet, the bridge recovers at 1× and stays quiet. After the MD boots, use PAGE/SHIFT or an explicit host rate request to enable Turbo again. Reading either rate query does not change that state.
 
-A receive framing/parity fault is counted and the damaged incoming message is abandoned, but it does not immediately switch the UART baud. Outgoing payload waits for fresh clean wire activity while keepalives continue; clean incoming messages remain receivable. Fresh incoming traffic releases the output hold at the same rate. Without fresh evidence for 400 ms the port returns to 1×. This allowance follows the [original firmware's quantized receive-watchdog timing](TM1_REFERENCE.md) and tolerates a missed 150 ms sensing byte plus jitter; negotiation confirmation still uses its separate 300 ms deadline. Repeated faults do not restart the peer-loss deadline. Explicit transitions that must let the other end expire use a 450 ms quiet guard. Interrupted transfers still require content/checksum validation and application-level retry.
+A framing or parity fault abandons the damaged input message and holds outgoing payload. Keepalives continue. Clean incoming messages can restore service at the same rate. Without fresh evidence for 400 ms the port returns to 1×. This allowance follows the [original firmware's receive-watchdog timing](TM1_REFERENCE.md) and tolerates a missed 150 ms sensing byte plus jitter. Negotiation confirmation has its own 300 ms deadline. Repeated faults do not restart the peer-loss deadline. Explicit transitions that must let the other end expire use a 450 ms quiet guard.
 
-Like the TM-1, this policy cannot distinguish every wrong-baud alias from real MIDI. A 1× sensing byte received at 2× can look like a valid MIDI Clock; continuously arriving valid-looking bytes may retain the old rate until there is a quiet gap or an explicit recovery request. A normal MD power-off supplies that gap. This is an intentional change from RC1's stricter FE/SysEx-only watchdog, made to match the TM-1's live-link behaviour rather than retain that heuristic.
+A 1× sensing byte received at 2× can look like a valid MIDI Clock. A continuous stream of valid-looking bytes can retain the old rate until a quiet gap or an explicit recovery request. A normal MD power-off supplies that gap.
 
 ### Machinedrum MIDI UPGRADE
 
@@ -65,4 +97,4 @@ Each DIN pair has its own input ring, packetizer and output byte queue. The two 
 
 For host-to-DIN SysEx, the bridge can prefill an open message to reduce gaps during concurrent dumps. It releases a complete record immediately when its turn reaches the head of the queue. It also releases the pending start when a subsequent channel status ends the record. For an open record the prefill ends at 7,168 bytes, after 150 ms without new payload, or after 1,250 ms from its start. After 150 ms it also releases a queue that accumulated fewer than one byte per elapsed millisecond. These are limits on deliberate buffering. Queued earlier MIDI, negotiation, the DIN serialization time and USB scheduling add to the time a host observes.
 
-During a host IN pause, the main MCU can keep receiving into external SRAM. The UART interrupt records genuine FE and progressing SysEx before checking space in the raw ring. A full ring can lose part of the message while a live sensing peer retains its negotiated rate. A received F7 after a fault can be a recovery terminator. Verify the expected length and contents before accepting a dump.
+During a host IN pause, the main MCU can keep receiving into external SRAM. The UART interrupt records clean wire activity before checking space in the raw ring. A full ring can lose part of the message while a live sensing peer retains its negotiated rate. A received F7 after a fault can be a recovery terminator. Verify the expected length and contents before accepting a dump.

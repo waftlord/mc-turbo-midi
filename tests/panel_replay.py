@@ -41,7 +41,8 @@ class PanelModel(MainAvr):
         self.screen = capture_oled(self)
 
     def through(self, stage):
-        while self.mem[0x3e] != stage and self.cycles < 2_000_000:
+        deadline = self.cycles + 2_000_000
+        while self.mem[0x3e] != stage and self.cycles < deadline:
             self.step()
         assert self.mem[0x3e] == stage, 'panel probe timed out'
 
@@ -54,6 +55,7 @@ FONT = {
     'G': '3e4149497a', 'I': '00417f4100', 'K': '7f08142241', 'L': '7f40404040', 'M': '7f020c027f',
     'N': '7f0408107f', 'O': '3e4141413e', 'P': '7f09090906', 'R': '7f09192946', 'S': '4649494931',
     'T': '01017f0101', 'U': '3f4040403f', 'W': '3f4038403f', 'X': '6314081463', 'Y': '0708700807',
+    'C': '3e41414122', 'H': '7f0808087f',
 }
 
 
@@ -84,13 +86,124 @@ def check_port(screen, port, rate, status, detail=''):
     assert screen[3][base:base+63] == bottom, f'P{port+1} detail {detail!r}'
 
 
+def check_routing(avr):
+    a, b, c, d = 1, 2, 4, 8
+    warning, fault, linking, offline, scan_only = 1, 2, 4, 8, 128
+    route = 0
+
+    def scan(keys=0, elapsed=2, flags=0, turbo=0):
+        nonlocal route
+        avr.buttons = 0xff ^ keys
+        avr.mem[0x98:0x9a] = elapsed.to_bytes(2, 'little')
+        avr.mem[0x4a:0x4c] = bytes((route, flags))
+        avr.through((avr.mem[0x3e] + 1) & 255)
+        route = avr.mem[0x4a]
+        assert avr.mem[0x4b] == turbo, 'encoder and Turbo button commands crossed'
+
+    def tap(keys, flags=0, turbo=0):
+        scan(keys, flags=scan_only)
+        scan(keys, elapsed=16, flags=scan_only, turbo=turbo)
+        scan(flags=scan_only)
+        scan(elapsed=16, flags=flags)
+
+    def check_table(selected):
+        assert avr.screen[0][4:123] == pixels(' DIR   SYNC NOTE  CC')
+        for i in (0, 1):
+            expected = bytearray(128)
+            expected[4:39] = pixels('2 TO 1' if i else '1 TO 2')
+            for col, center in enumerate((57, 87, 117)):
+                on = route & (1 << (col * 2 + i))
+                data = pixels('ON' if on else 'OFF')
+                x = center - len(data) // 2
+                expected[x:x+len(data)] = data
+            if selected == i:
+                expected = bytes(value ^ 255 for value in expected)
+            assert avr.screen[1 + i] == expected, f'row {i} selected {selected}, route {route}'
+
+    def speeds():
+        assert avr.screen[3][4:33] == pixels('P1 1X')
+        assert avr.screen[3][94:123] == pixels('P2 4X')
+
+    tap(b | c | d)
+    assert route == 0
+    scan(a)
+    scan(a, elapsed=14)
+    scan()
+    scan(elapsed=16)
+    check_port(avr.screen, 0, '1X', 'READY')  # Bounce never opened the editor.
+    tap(a)
+    check_table(0)
+    speeds()
+    tap(b)
+    assert route == 1
+    tap(a)
+    tap(c)
+    tap(d)
+    assert route == 0x29
+    check_table(1)
+    scan(flags=warning | fault | linking)
+    assert pixels('DIN ERR') in avr.screen[3][:64] and pixels('LINKING') in avr.screen[3][64:]
+    scan(flags=warning)
+    assert avr.screen[3].count(pixels('THRU ERR')) == 2
+    scan(elapsed=7977)  # 18 ms release + 4 ms of warnings + 7977, across wrap.
+    check_table(1)
+    scan(elapsed=1)
+    check_port(avr.screen, 0, '1X', 'READY', 'TO 2 S')
+    check_port(avr.screen, 1, '4X', 'TURBO', 'TO 1 NC')
+    scan(flags=offline)
+    check_port(avr.screen, 0, '1X', '', 'TO 2 S')
+    scan(flags=warning)
+    check_port(avr.screen, 0, '1X', 'READY', 'THRU ERR')
+    tap(a)
+    check_table(1)  # Reopening keeps the last row.
+    tap(b)
+    assert route == 0x2a
+    tap(b)
+    assert route == 0x28
+    for row in (1, 0):
+        for combo in range(64):
+            if combo & 3 == 3:
+                continue
+            for key, bit in ((b, 1), (c, 4), (d, 16)):
+                route = combo
+                tap(key, scan_only)
+                expected = combo ^ (bit << row)
+                if key == b:
+                    expected &= ~(1 << (1 - row))
+                assert route == expected, (combo, row, key, route)
+        tap(a)
+        check_table(1 - row)
+
+    for outside in (False, True):
+        route = 0x3d
+        if outside:
+            tap(a)
+            tap(0xf0, turbo=15)  # All four original panel switches.
+            check_port(avr.screen, 0, '1X', 'READY', 'TO 2 SNC')
+        scan(a)
+        scan(a, elapsed=16)
+        scan(a, elapsed=998)
+        assert route == 0x3d
+        scan(a)
+        assert route == 0
+        scan()
+        scan(elapsed=16)
+        check_port(avr.screen, 0, '1X', 'READY')
+        check_port(avr.screen, 1, '4X', 'TURBO')
+    print('Routing: debounced switches, all 48 states on both rows, hold clear, timeout across wrap, '
+          'row memory, summaries, warning priority and local routing without USB passed.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, default=ROOT / 'src')
     args = parser.parse_args()
     # Older sources can still be profiled with the same driver before the
     # display assertions. Their status type has no cap preview field.
-    preview_flag = ['-DPANEL_HAS_PREVIEW'] if 'previewLimit' in (args.source / 'Panel.h').read_text() else []
+    header = (args.source / 'Panel.h').read_text()
+    preview_flag = ['-DPANEL_HAS_PREVIEW'] if 'previewLimit' in header else []
+    if 'takeRouteRequest' in header:
+        preview_flag.append('-DPANEL_HAS_ROUTING')
     cc = shutil.which('avr-g++') or Path.home() / '.platformio/packages/toolchain-atmelavr/bin/avr-g++'
     bindir = Path(cc).parent
     with tempfile.TemporaryDirectory() as temp:
@@ -170,6 +283,8 @@ def main():
             assert not avr.mem[0x2e] & 0x20, 'negotiating LED must blink off'
     print('Both OLED columns: settled rate, four activity indicators, READY/TURBO, cap preview, '
           'LINKING, four fault labels, peer loss, USB wait and independent 1500 ms preview expiry passed.')
+    if 'takeRouteRequest' in header:
+        check_routing(avr)
 
 
 if __name__ == '__main__':
